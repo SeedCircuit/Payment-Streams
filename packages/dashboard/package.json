@@ -15,8 +15,8 @@
   },
   "dependencies": {
     "@canton-network/dapp-sdk": "1.7.1",
-    "@partylayer/provider": "0.6.0",
-    "@partylayer/sdk": "0.19.0",
+    "@partylayer/provider": "0.6.1",
+    "@partylayer/sdk": "0.21.0",
     "@canton-streams/sdk": "workspace:*",
     "@hookform/resolvers": "5.2.2",
     "@radix-ui/react-slot": "1.2.4",
