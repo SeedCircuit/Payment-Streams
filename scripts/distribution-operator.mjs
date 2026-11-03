@@ -1,0 +1,400 @@
+#!/usr/bin/env node
+
+import { readFileSync } from 'node:fs';
+
+const env = (key, fallback = '') => String(process.env[key] ?? fallback).trim();
+const PROXY = env('PROXY_URL', 'http://127.0.0.1:4000').replace(/\/+$/, '');
+const LEDGER = env('LEDGER_URL', 'http://127.0.0.1:7575').replace(/\/+$/, '');
+const LEDGER_TOKEN = env('LEDGER_TOKEN');
+const LEDGER_USER = env('LEDGER_USER_ID');
+const OPERATOR = env('OPERATOR_PARTY');
+const SERVICE_TOKEN = env('PROXY_SERVICE_TOKEN');
+const OPERATOR_TOKEN = env('OPERATOR_TOKEN');
+const PARTY_TOKEN = env('PARTY_TOKEN');
+const ALLOCATION = '#splice-api-token-allocation-v2:Splice.Api.Token.AllocationV2:Allocation';
+const SCALE = 10n ** 10n;
+
+const log = (...parts) => console.log(new Date().toISOString().slice(0, 19), ...parts);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const hasRunway = (nif) => !!nif && typeof nif === 'object' && Object.keys(nif).length > 0;
+const accountKey = (account) => `${account.owner}|${account.id ?? ''}`;
+
+function fail(message) {
+  console.error(`error: ${message}`);
+  process.exit(1);
+}
+
+function need(name, value) {
+  if (!value) fail(`${name} is not set`);
+  return value;
+}
+
+function units(amount) {
+  const [whole, frac = ''] = String(amount).split('.');
+  return BigInt(whole || '0') * SCALE + BigInt((frac + '0'.repeat(10)).slice(0, 10));
+}
+
+function decimal(value) {
+  const whole = value / SCALE;
+  const frac = (value % SCALE).toString().padStart(10, '0').replace(/0+$/, '');
+  return frac ? `${whole}.${frac}` : `${whole}`;
+}
+
+function parseArgs(argv) {
+  const positional = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i].startsWith('--')) flags[argv[i].slice(2)] = argv[i + 1] ?? '';
+    else {
+      positional.push(argv[i]);
+      continue;
+    }
+    i += 1;
+  }
+  return { positional, flags };
+}
+
+async function proxy(method, path, body, token) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(`${PROXY}${path}`, {
+    method,
+    headers,
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  const text = await res.text();
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = { raw: text };
+  }
+  return { status: res.status, json };
+}
+
+async function proxyOk(method, path, body, token, label) {
+  const res = await proxy(method, path, body, token);
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(`${label}: HTTP ${res.status} ${JSON.stringify(res.json).slice(0, 400)}`);
+  }
+  return res.json;
+}
+
+function ledgerHeaders() {
+  const headers = { 'Content-Type': 'application/json' };
+  if (LEDGER_TOKEN) headers.Authorization = `Bearer ${LEDGER_TOKEN}`;
+  return headers;
+}
+
+async function ledgerEnd() {
+  const res = await fetch(`${LEDGER}/v2/state/ledger-end`, { headers: ledgerHeaders() });
+  if (!res.ok) throw new Error(`ledger-end: HTTP ${res.status}`);
+  return (await res.json()).offset;
+}
+
+async function activeContracts(party, identifierFilter) {
+  const offset = await ledgerEnd();
+  const protocols = ['daml.ws.auth', ...(LEDGER_TOKEN ? [`jwt.token.${LEDGER_TOKEN}`] : [])];
+  const wsUrl = `${LEDGER.replace(/^http/, 'ws')}/v2/state/active-contracts`;
+  return new Promise((resolve, reject) => {
+    const events = [];
+    const ws = new WebSocket(wsUrl, protocols);
+    ws.onopen = () =>
+      ws.send(
+        JSON.stringify({
+          filter: { filtersByParty: { [party]: { cumulative: [{ identifierFilter }] } } },
+          verbose: false,
+          activeAtOffset: offset,
+        }),
+      );
+    ws.onmessage = (message) => {
+      const data = JSON.parse(message.data);
+      if (data?.code || data?.errors) {
+        reject(new Error(`active-contracts: ${JSON.stringify(data).slice(0, 300)}`));
+        ws.close();
+        return;
+      }
+      const created = data?.contractEntry?.JsActiveContract?.createdEvent;
+      if (created) events.push(created);
+    };
+    ws.onclose = () => resolve(events);
+    ws.onerror = () => reject(new Error('active-contracts websocket failed'));
+  });
+}
+
+async function submit(party, prepared, commandId) {
+  const body = {
+    commands: [prepared.command],
+    commandId,
+    actAs: [party],
+    readAs: [],
+    ...(LEDGER_USER ? { userId: LEDGER_USER } : {}),
+    ...(prepared.disclosedContracts?.length ? { disclosedContracts: prepared.disclosedContracts } : {}),
+  };
+  const res = await fetch(`${LEDGER}/v2/commands/submit-and-wait-for-transaction-tree`, {
+    method: 'POST',
+    headers: ledgerHeaders(),
+    body: JSON.stringify(body),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (res.status !== 200) {
+    throw new Error(`submit ${commandId}: HTTP ${res.status} ${String(json.cause ?? JSON.stringify(json)).slice(0, 400)}`);
+  }
+  return json.transactionTree?.updateId;
+}
+
+async function allocations(streamId) {
+  const events = await activeContracts(need('OPERATOR_PARTY', OPERATOR), {
+    InterfaceFilter: { value: { interfaceId: ALLOCATION, includeInterfaceView: true } },
+  });
+  return events
+    .map((event) => {
+      const view = event.interfaceViews?.[0]?.viewValue ?? {};
+      return {
+        cid: event.contractId,
+        streamId: view.settlement?.meta?.values?.['cantonstreams.dev/stream-id'],
+        settlementId: view.settlement?.id,
+        authorizer: view.allocation?.authorizer?.owner,
+        nextIterationFunding: view.allocation?.nextIterationFunding,
+        settlementDeadline: view.allocation?.settlementDeadline,
+        meta: view.allocation?.meta?.values ?? {},
+      };
+    })
+    .filter((allocation) => !streamId || allocation.streamId === streamId);
+}
+
+async function records() {
+  const json = await proxyOk('GET', '/api/distributions', undefined, need('OPERATOR_TOKEN', OPERATOR_TOKEN), 'list distributions');
+  return Array.isArray(json) ? json : json.distributions ?? [];
+}
+
+async function record(streamId) {
+  const found = (await records()).find((item) => item.streamId === streamId);
+  if (!found) throw new Error(`distribution ${streamId} not found`);
+  return found;
+}
+
+async function create(file) {
+  const payload = JSON.parse(readFileSync(need('payroll file', file), 'utf8'));
+  const result = await proxyOk('POST', '/api/distributions', payload, need('PROXY_SERVICE_TOKEN', SERVICE_TOKEN), 'create');
+  log(`created ${result.streamId} (update ${result.updateId})`);
+}
+
+async function holdingsFor(party, instrumentId) {
+  const assets = await proxyOk('GET', '/api/assets', undefined, undefined, 'assets');
+  const asset = assets.find((a) => a.instrumentAdmin === instrumentId.admin && a.instrumentId === instrumentId.id);
+  if (!asset?.holdingTemplateId) throw new Error(`instrument ${instrumentId.id} is not a configured asset`);
+  const events = await activeContracts(party, {
+    TemplateFilter: { value: { templateId: asset.holdingTemplateId, includeCreatedEventBlob: false } },
+  });
+  return events
+    .map((event) => {
+      const arg = event.createArgument ?? {};
+      if (arg.owner !== party) return null;
+      const instrument = arg.instrument;
+      if (instrument && (instrument.id !== instrumentId.id || (instrument.source ?? instrument.admin) !== instrumentId.admin)) {
+        return null;
+      }
+      if (arg.lock) return null;
+      const amount = typeof arg.amount === 'object' ? arg.amount?.initialAmount : arg.amount;
+      return { cid: event.contractId, amount: units(amount ?? '0') };
+    })
+    .filter(Boolean);
+}
+
+async function fund(streamId, flags) {
+  const periods = Number(flags.periods);
+  if (!Number.isSafeInteger(periods) || periods < 1) fail('--periods must be a positive integer');
+  const rec = await record(streamId);
+  if (rec.status !== 'AwaitingFunding') fail(`distribution is ${rec.status}, not AwaitingFunding`);
+  const payer = rec.payerAccount.owner;
+  const runway = units(rec.grossAmountPerPeriod) * BigInt(periods);
+  const lastDue = Math.max(Date.now(), Date.parse(rec.startTime)) + periods * rec.periodSeconds * 1000;
+  const deadline = flags.deadline || new Date(lastDue + Math.max(rec.periodSeconds * 1000, 86_400_000)).toISOString();
+
+  const inputs = [];
+  let total = 0n;
+  for (const holding of (await holdingsFor(payer, rec.instrumentId)).sort((a, b) => (b.amount > a.amount ? 1 : -1))) {
+    if (total >= runway) break;
+    inputs.push(holding.cid);
+    total += holding.amount;
+  }
+  if (total < runway) fail(`payer holds ${decimal(total)} unlocked ${rec.instrumentId.id}; runway needs ${decimal(runway)}`);
+
+  const prepared = await proxyOk(
+    'POST',
+    `/api/distributions/${rec.contractId}/prepare-funding`,
+    {
+      grossAmount: rec.grossAmountPerPeriod,
+      settlementDeadline: deadline,
+      inputHoldingCids: inputs,
+      nextIterationFunding: { [rec.instrumentId.id]: decimal(runway) },
+    },
+    need('PARTY_TOKEN', PARTY_TOKEN),
+    'prepare-funding',
+  );
+  const updateId = await submit(payer, prepared, `${streamId}-fund-${rec.fundingCount + 1}`);
+  log(`funded ${decimal(runway)} ${rec.instrumentId.id} for ${periods} periods (update ${updateId})`);
+  const allocation = (await allocations(streamId)).find(
+    (a) => a.authorizer === payer && a.settlementId === prepared.fundingId && hasRunway(a.nextIterationFunding),
+  );
+  if (!allocation) fail('funding allocation not visible to the operator yet; `run` will record it');
+  await proxyOk(
+    'POST',
+    `/api/distributions/${rec.contractId}/record-funding`,
+    { amount: decimal(runway), fundingId: prepared.fundingId, allocationCid: allocation.cid, settlementDeadline: deadline },
+    SERVICE_TOKEN,
+    'record-funding',
+  );
+  log('funding recorded; waiting for recipients to authorize');
+}
+
+async function authorize(streamId, flags) {
+  const receiver = need('--receiver', flags.receiver);
+  const receiverAccount = { owner: receiver, id: flags['account-id'] ?? '' };
+  const rec = await record(streamId);
+  const prepared = await proxyOk(
+    'POST',
+    `/api/distributions/${rec.contractId}/prepare-recipient-authorization`,
+    { receiverAccount },
+    need('PARTY_TOKEN', PARTY_TOKEN),
+    'prepare-recipient-authorization',
+  );
+  const updateId = await submit(receiver, prepared, `${streamId}-auth-${prepared.authorizationId}`);
+  log(`${receiver.split('::')[0]} authorized (update ${updateId}); \`run\` records it`);
+}
+
+async function recordFundingSeen(rec, live) {
+  const nextFundingId = `${rec.streamId}:funding:${rec.fundingCount + 1}`;
+  const allocation = live.find(
+    (a) => a.authorizer === rec.payerAccount.owner && a.settlementId === nextFundingId && hasRunway(a.nextIterationFunding),
+  );
+  if (!allocation) return;
+  const amount = Object.values(allocation.nextIterationFunding).reduce((sum, v) => sum + units(v), 0n);
+  await proxyOk(
+    'POST',
+    `/api/distributions/${rec.contractId}/record-funding`,
+    {
+      amount: decimal(amount),
+      fundingId: allocation.settlementId,
+      allocationCid: allocation.cid,
+      settlementDeadline: allocation.settlementDeadline,
+    },
+    SERVICE_TOKEN,
+    'record-funding',
+  );
+  log(`${rec.streamId}: recorded payer funding ${decimal(amount)}`);
+}
+
+async function recordAuthorizations(rec, live) {
+  const done = new Set(rec.recipientAuthorizations.map((a) => accountKey(a.receiver)));
+  const usedIds = new Set(rec.recipientAuthorizations.map((a) => a.authorizationId));
+  const receivers = [...new Map(rec.legs.map((leg) => [accountKey(leg.receiver), leg.receiver])).values()];
+  for (const receiver of receivers) {
+    if (done.has(accountKey(receiver))) continue;
+    const allocation = live.find(
+      (a) =>
+        a.authorizer === receiver.owner &&
+        a.settlementId === rec.lastFundingId &&
+        !hasRunway(a.nextIterationFunding) &&
+        !usedIds.has(a.meta['cantonstreams.dev/recipient-authorization-id']),
+    );
+    const authorizationId = allocation?.meta['cantonstreams.dev/recipient-authorization-id'];
+    if (!authorizationId) continue;
+    const current = await record(rec.streamId);
+    await proxyOk(
+      'POST',
+      `/api/distributions/${current.contractId}/record-recipient-authorization`,
+      { receiverAccount: { owner: receiver.owner, id: receiver.id ?? '' }, authorizationId, allocationCid: allocation.cid },
+      SERVICE_TOKEN,
+      'record-recipient-authorization',
+    );
+    done.add(accountKey(receiver));
+    log(`${rec.streamId}: recorded authorization from ${receiver.owner.split('::')[0]}`);
+  }
+  if (receivers.every((receiver) => done.has(accountKey(receiver)))) {
+    const current = await record(rec.streamId);
+    await proxyOk('POST', `/api/distributions/${current.contractId}/activate`, {}, SERVICE_TOKEN, 'activate');
+    log(`${rec.streamId}: every recipient authorized, distribution active`);
+  }
+}
+
+async function settleIfDue(rec) {
+  const before = new Set((await allocations(rec.streamId)).map((a) => a.cid));
+  const prepared = await proxy('POST', `/api/distributions/${rec.contractId}/prepare-settlement`, {}, SERVICE_TOKEN);
+  if (prepared.status !== 200) return prepared.json?.reason ?? `HTTP ${prepared.status}`;
+  const period = rec.settlementCount + 1;
+  const updateId = await submit(OPERATOR, prepared.json, `${rec.streamId}-settle-${period}`);
+  log(`${rec.streamId}: period ${period} settled (update ${updateId})`);
+  const body = { grossAmount: rec.grossAmountPerPeriod, settlementId: updateId, settledAt: prepared.json.settledAt };
+  const remaining = units(rec.totalFunded) - units(rec.totalGrossSettled) - units(rec.grossAmountPerPeriod);
+  if (remaining > 0n) {
+    const fresh = (await allocations(rec.streamId)).filter((a) => !before.has(a.cid));
+    const payerNext = fresh.find((a) => a.authorizer === rec.payerAccount.owner && hasRunway(a.nextIterationFunding));
+    if (!payerNext) throw new Error(`${rec.streamId}: payer allocation did not roll after period ${period}`);
+    const recipients = {};
+    for (const authorization of rec.recipientAuthorizations) {
+      const next = fresh.find((a) => a.authorizer === authorization.receiver.owner && !hasRunway(a.nextIterationFunding));
+      if (!next) throw new Error(`${rec.streamId}: allocation for ${authorization.receiver.owner} did not roll`);
+      recipients[authorization.authorizationId] = next.cid;
+    }
+    Object.assign(body, { newAllocationCid: payerNext.cid, newRecipientAllocationCids: recipients });
+  } else {
+    Object.assign(body, { newRecipientAllocationCids: {} });
+  }
+  await proxyOk('POST', `/api/distributions/${rec.contractId}/record-settlement`, body, SERVICE_TOKEN, 'record-settlement');
+  log(`${rec.streamId}: period ${period} recorded`);
+  return 'settled';
+}
+
+async function tick(only) {
+  const all = (await records()).filter((rec) => rec.operator === OPERATOR && (!only || rec.streamId === only));
+  const live = all.length ? await allocations() : [];
+  for (const rec of all) {
+    try {
+      if (rec.status === 'AwaitingFunding') await recordFundingSeen(rec, live);
+      else if (rec.status === 'AwaitingRecipients') await recordAuthorizations(rec, live);
+      else if (rec.status === 'DistributionActive') await settleIfDue(rec);
+    } catch (err) {
+      log(`${rec.streamId}: ${err.message}`);
+    }
+  }
+}
+
+async function run(flags) {
+  need('OPERATOR_PARTY', OPERATOR);
+  need('PROXY_SERVICE_TOKEN', SERVICE_TOKEN);
+  const interval = Math.max(5, Number(flags.interval ?? 15)) * 1000;
+  log(`operator ${OPERATOR.split('::')[0]} watching ${flags.stream ?? 'all distributions'}`);
+  for (;;) {
+    try {
+      await tick(flags.stream);
+    } catch (err) {
+      log(`tick failed: ${err.message}`);
+    }
+    await sleep(interval);
+  }
+}
+
+async function status(streamId) {
+  const list = (await records()).filter((rec) => !streamId || rec.streamId === streamId);
+  for (const rec of list) {
+    console.log(
+      `${rec.streamId}  ${rec.status}  funded=${rec.totalFunded} settled=${rec.totalGrossSettled} ` +
+        `periods=${rec.settlementCount} recipients=${rec.recipientAuthorizations.length}/${new Set(rec.legs.map((l) => accountKey(l.receiver))).size}`,
+    );
+  }
+}
+
+const [command, ...rest] = process.argv.slice(2);
+const { positional, flags } = parseArgs(rest);
+try {
+  if (command === 'create') await create(positional[0]);
+  else if (command === 'fund') await fund(need('streamId', positional[0]), flags);
+  else if (command === 'authorize') await authorize(need('streamId', positional[0]), flags);
+  else if (command === 'run') await run(flags);
+  else if (command === 'status') await status(positional[0]);
+  else fail('usage: distribution-operator.mjs <create|fund|authorize|run|status> ...');
+} catch (err) {
+  fail(err.message);
+}

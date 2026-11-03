@@ -8,6 +8,7 @@ All notable changes to Canton Payment Streams are documented here. The format is
 
 - **Generic multi-recipient distribution streams** — operator-hosted, non-custodial schedule records with percentage or fixed-amount destinations; paired payer `SenderSide` and destination `ReceiverSide` allocations through standard wallet flows; atomic operator settlement through `SettlementFactory_SettleBatch`; multi-period runway through `nextIterationFunding`; participant-scoped dashboard views and an integration guide.
 - Create-stream notice for assets without transfer pre-approval, pointing recurring payments to distributions.
+- Self-hosted payroll guide (`docs/integration-guide/self-hosted-payroll.md`) and a reference operator, `scripts/distribution-operator.mjs`, that creates, funds and authorizes distributions and settles each period as it falls due.
 
 ### Changed
 
