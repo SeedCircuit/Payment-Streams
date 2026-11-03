@@ -23,7 +23,7 @@ vi.mock('@partylayer/sdk', () => ({
   }),
 }));
 
-import { partyLayerWalletClient } from './partyLayerClient.js';
+import { allowLoopOnNetwork, partyLayerWalletClient } from './partyLayerClient.js';
 
 describe('PartyLayer Loop connection', () => {
   beforeEach(() => {
@@ -44,5 +44,25 @@ describe('PartyLayer Loop connection', () => {
     expect(result.isConnected).toBe(true);
     expect(mocks.connect).toHaveBeenCalledWith({ walletId: 'loop' });
     expect(localStorage.getItem('loop_connect')).toBe(handshake);
+  });
+});
+
+describe('allowLoopOnNetwork', () => {
+  it('adds the configured network to the Loop registry entry only', async () => {
+    const registryClient = {
+      getRegistry: async () => ({
+        wallets: [
+          { id: 'loop', supportedNetworks: ['devnet', 'mainnet'] },
+          { id: 'cantor8', supportedNetworks: ['devnet', 'mainnet'] },
+        ],
+      }),
+    };
+    const client = { registryClient } as unknown as Parameters<typeof allowLoopOnNetwork>[0];
+
+    allowLoopOnNetwork(client, 'testnet');
+    const reg = await registryClient.getRegistry();
+
+    expect(reg.wallets[0]?.supportedNetworks).toEqual(['devnet', 'mainnet', 'testnet']);
+    expect(reg.wallets[1]?.supportedNetworks).toEqual(['devnet', 'mainnet']);
   });
 });
