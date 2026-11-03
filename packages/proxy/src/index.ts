@@ -2417,10 +2417,10 @@ app.post('/api/distributions/:contractId/prepare-recipient-authorization', async
     const body = (req.body ?? {}) as Record<string, unknown>;
     const receiverAccount = parseDistributionAccount(body['receiverAccount'], 'receiverAccount');
     enforceRole(auth.party, 'recipient', undefined, receiverAccount.owner);
-    const configured = configuredDistributionReceiverAccounts(record).some((account) =>
+    const receiverIndex = configuredDistributionReceiverAccounts(record).findIndex((account) =>
       sameDistributionAccount(account, receiverAccount),
     );
-    if (!configured) {
+    if (receiverIndex < 0) {
       throw new AuthError(
         403,
         'recipient_scope_violation',
@@ -2449,7 +2449,7 @@ app.post('/api/distributions/:contractId/prepare-recipient-authorization', async
     }
     const authorizationId = requireId(
       body['authorizationId'] ??
-        `${record.lastFundingId}:receiver:${record.recipientAuthorizations.length + 1}`,
+        `${record.lastFundingId}:receiver:${receiverIndex + 1}`,
       'authorizationId',
     );
     const prepared = await prepareDistributionRecipientAuthorization({
