@@ -1635,11 +1635,12 @@ export interface PreparedClaim {
 }
 
 function streamMeta(agreement: V1Agreement, ref: string): { values: Record<string, string> } {
+  const appId = agreement.appId ?? (process.env['CANTON_STREAMS_APP_ID']?.trim() || undefined);
   return {
     values: {
       'cantonstreams.dev/ref': ref,
       'cantonstreams.dev/v': '1',
-      ...(agreement.appId ? { 'cantonstreams.dev/app': agreement.appId } : {}),
+      ...(appId ? { 'cantonstreams.dev/app': appId } : {}),
       'cantonstreams.dev/agreement': agreement.agreementId,
       ...(agreement.externalRef ? { 'cantonstreams.dev/external-ref': agreement.externalRef } : {}),
     },

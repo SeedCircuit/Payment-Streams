@@ -178,6 +178,7 @@ const CANTON_USE_TLS = process.env['CANTON_USE_TLS'] === 'true';
 // network and its ledger-API auth is disabled, so the token is unused there.
 const CANTON_ALLOW_INSECURE_TOKEN = process.env['CANTON_ALLOW_INSECURE_TOKEN'] === 'true';
 const CANTON_SYNCHRONIZER_ID = process.env['CANTON_SYNCHRONIZER_ID'];
+const STREAMS_APP_ID = process.env['CANTON_STREAMS_APP_ID']?.trim() || undefined;
 const autoWithdrawConfig = parseAutoWithdrawConfig(process.env);
 
 /** Auth configuration parsed from environment. */
@@ -2592,6 +2593,9 @@ app.post('/api/distributions/:contractId/prepare-settlement', async (req, res) =
       meta: {
         'cantonstreams.dev/stream-id': record.streamId,
         'cantonstreams.dev/settlement-sequence': String(record.settlementCount + 1),
+        'cantonstreams.dev/ref': `${record.streamId}:cycle-${record.settlementCount + 1}`,
+        'cantonstreams.dev/v': '1',
+        ...(STREAMS_APP_ID ? { 'cantonstreams.dev/app': STREAMS_APP_ID } : {}),
       },
     });
     res.json(

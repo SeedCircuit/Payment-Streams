@@ -17,6 +17,7 @@ All notable changes to Canton Payment Streams are documented here. The format is
 
 ### Fixed
 
+- Distribution settlements carry the usage-attribution keys (`cantonstreams.dev/ref` as `<streamId>:cycle-<n>`, and `cantonstreams.dev/app` when `CANTON_STREAMS_APP_ID` is set), and `scripts/scan-usage-report.mjs` counts each `SettlementFactory_SettleBatch` as one settlement with all of its recipients. Direct streams also fall back to `CANTON_STREAMS_APP_ID` when a stream has no `appId`.
 - Holding reads larger than the participant's HTTP list limit stream over the WebSocket active-contracts endpoint instead of failing (adds the `ws` dependency).
 - Holdings under a template shared by several tokens are matched to the stream's instrument before they are spent.
 - V2 transfer offers, whose parties are accounts, are no longer dropped from the recipient inbox or from wallet transfer proofs.

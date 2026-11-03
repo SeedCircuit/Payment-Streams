@@ -153,7 +153,21 @@ async function page(after) {
  *   - allocation-lane: AmuletAllocation CREATE (settlement/leg meta)
  *   - transfer-lane:   TransferFactory_Transfer EXERCISE (transfer.meta)
  */
+const partyOf = (p) => (p && typeof p === 'object' ? p.owner : p);
+
 function attributionOf(ev) {
+  const arg = ev.choice_argument ?? ev.exercise_argument ?? {};
+  if (ev.choice === 'SettlementFactory_SettleBatch') {
+    const values = arg.extraArgs?.meta?.values ?? {};
+    const legs = arg.transferLegs ?? [];
+    if (!values[META_KEY] || !legs.length) return undefined;
+    const receivers = [...new Set(legs.map((l) => partyOf(l.receiver)).filter(Boolean))];
+    return {
+      ref: values[META_KEY], appMeta: values[APP_META_KEY], agreement: values[AGREEMENT_META_KEY],
+      sender: partyOf(legs[0].sender), receiver: receivers[0], receivers,
+      amount: legs.reduce((sum, l) => sum + Number(l.amount ?? 0), 0),
+    };
+  }
   const spec = ev.create_arguments?.allocation;
   if (spec) {
     const metaValues = {
@@ -166,17 +180,17 @@ function attributionOf(ev) {
       const leg = spec.transferLeg ?? {};
       return {
         ref, appMeta: metaValues[APP_META_KEY], agreement: metaValues[AGREEMENT_META_KEY],
-        sender: leg.sender, receiver: leg.receiver, amount: Number(leg.amount ?? 0),
+        sender: partyOf(leg.sender), receiver: partyOf(leg.receiver), amount: Number(leg.amount ?? 0),
       };
     }
   }
-  const xfer = (ev.choice_argument ?? ev.exercise_argument ?? {}).transfer;
+  const xfer = arg.transfer;
   if (xfer?.meta?.values?.[META_KEY]) {
     return {
       ref: xfer.meta.values[META_KEY],
       appMeta: xfer.meta.values[APP_META_KEY],
       agreement: xfer.meta.values[AGREEMENT_META_KEY],
-      sender: xfer.sender, receiver: xfer.receiver, amount: Number(xfer.amount ?? 0),
+      sender: partyOf(xfer.sender), receiver: partyOf(xfer.receiver), amount: Number(xfer.amount ?? 0),
     };
   }
   return undefined;
@@ -227,7 +241,7 @@ for (const e of state.evidence) {
   a.totalAmount += e.amount;
   a.streams.add(e.ref.replace(/:cycle-\d+$/, ''));
   if (e.sender) a.senders.add(e.sender);
-  if (e.receiver) a.receivers.add(e.receiver);
+  for (const r of e.receivers ?? [e.receiver]) if (r) a.receivers.add(r);
   a.bySource[e.source ?? 'namespace'] += 1;
   if (e.tagMismatch) a.tagMismatches += 1;
   if (e.recordTime < a.firstSeen) a.firstSeen = e.recordTime;
@@ -268,7 +282,7 @@ for (const e of state.evidence) {
   };
   g.settlements += 1;
   g.totalAmount += e.amount;
-  if (e.receiver) g.receivers.add(e.receiver);
+  for (const r of e.receivers ?? [e.receiver]) if (r) g.receivers.add(r);
   g.apps.add(e.app);
   if (e.recordTime < g.firstSeen) g.firstSeen = e.recordTime;
   if (e.recordTime > g.lastSeen) g.lastSeen = e.recordTime;
