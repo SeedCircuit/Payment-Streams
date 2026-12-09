@@ -482,7 +482,7 @@ async function resolveOperatorEscrowEvent(
     : `#canton-streams:${parts[1]}:${parts[2]}`;
   const { offset } = await ledger(config, 'GET', '/v2/state/ledger-end');
   const rows: any[] = await ledger(config, 'POST', '/v2/state/active-contracts', {
-    filter: {
+    eventFormat: {
       filtersByParty: {
         [op]: {
           cumulative: [
@@ -490,8 +490,8 @@ async function resolveOperatorEscrowEvent(
           ],
         },
       },
+      verbose: false,
     },
-    verbose: false,
     activeAtOffset: offset,
   });
   const match = rows
@@ -595,7 +595,7 @@ export async function ensureEscrowPreapproval(config: V1LaneConfig): Promise<boo
   try {
     const { offset } = await ledger(config, 'GET', '/v2/state/ledger-end');
     const rows: any[] = await ledger(config, 'POST', '/v2/state/active-contracts', {
-      filter: {
+      eventFormat: {
         filtersByParty: {
           [config.escrowParty]: {
             cumulative: [
@@ -603,8 +603,8 @@ export async function ensureEscrowPreapproval(config: V1LaneConfig): Promise<boo
             ],
           },
         },
+        verbose: false,
       },
-      verbose: false,
       activeAtOffset: offset,
     });
     const has = rows.some(
@@ -713,7 +713,7 @@ export class EscrowLane {
     if (asset.key === 'cc') {
       const AMULET = '#splice-amulet:Splice.Amulet:Amulet';
       const rows: any[] = await ledger(this.config, 'POST', '/v2/state/active-contracts', {
-        filter: {
+        eventFormat: {
           filtersByParty: {
             [this.config.escrowParty]: {
               cumulative: [
@@ -721,8 +721,8 @@ export class EscrowLane {
               ],
             },
           },
+          verbose: false,
         },
-        verbose: false,
         activeAtOffset: offset,
       });
       let bal = 0;
@@ -733,7 +733,7 @@ export class EscrowLane {
       return bal;
     }
     const rows: any[] = await ledger(this.config, 'POST', '/v2/state/active-contracts', {
-      filter: {
+      eventFormat: {
         filtersByParty: {
           [this.config.escrowParty]: {
             cumulative: [
@@ -751,8 +751,8 @@ export class EscrowLane {
             ],
           },
         },
+        verbose: false,
       },
-      verbose: false,
       activeAtOffset: offset,
     });
     let bal = 0;
@@ -1333,8 +1333,7 @@ export class EscrowLane {
               }),
             );
       const rows: any[] = await ledger(this.config, 'POST', '/v2/state/active-contracts', {
-        filter: { filtersByParty: { [this.config.escrowParty]: { cumulative: tiFilters } } },
-        verbose: false,
+        eventFormat: { filtersByParty: { [this.config.escrowParty]: { cumulative: tiFilters } }, verbose: false },
         activeAtOffset: offset,
       });
       for (const r of rows) {
@@ -1525,8 +1524,7 @@ export class EscrowLane {
             }),
           );
     const rows: any[] = await ledger(this.config, 'POST', '/v2/state/active-contracts', {
-      filter: { filtersByParty: { [this.config.escrowParty]: { cumulative: filters } } },
-      verbose: false,
+      eventFormat: { filtersByParty: { [this.config.escrowParty]: { cumulative: filters } }, verbose: false },
       activeAtOffset: offset,
     });
     const s = new Set<string>();

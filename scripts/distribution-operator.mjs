@@ -102,8 +102,7 @@ async function activeContracts(party, identifierFilter) {
     ws.onopen = () =>
       ws.send(
         JSON.stringify({
-          filter: { filtersByParty: { [party]: { cumulative: [{ identifierFilter }] } } },
-          verbose: false,
+          eventFormat: { filtersByParty: { [party]: { cumulative: [{ identifierFilter }] } }, verbose: false },
           activeAtOffset: offset,
         }),
       );
@@ -131,7 +130,7 @@ async function submit(party, prepared, commandId) {
     ...(LEDGER_USER ? { userId: LEDGER_USER } : {}),
     ...(prepared.disclosedContracts?.length ? { disclosedContracts: prepared.disclosedContracts } : {}),
   };
-  const res = await fetch(`${LEDGER}/v2/commands/submit-and-wait-for-transaction-tree`, {
+  const res = await fetch(`${LEDGER}/v2/commands/submit-and-wait`, {
     method: 'POST',
     headers: ledgerHeaders(),
     body: JSON.stringify(body),
@@ -140,7 +139,7 @@ async function submit(party, prepared, commandId) {
   if (res.status !== 200) {
     throw new Error(`submit ${commandId}: HTTP ${res.status} ${String(json.cause ?? JSON.stringify(json)).slice(0, 400)}`);
   }
-  return json.transactionTree?.updateId;
+  return json.updateId;
 }
 
 async function allocations(streamId) {

@@ -653,7 +653,7 @@ class TransferEventsSubscriberImpl extends EventEmitter implements TransferEvent
 
   /**
    * Ledger-API fallback subscription. Opens a long-poll subscription to
-   * the Ledger API `/v2/updates/flats` (or equivalent) filtered to our
+   * the Ledger API `/v2/updates` filtered to our
    * package hashes + V2 `Allocation_Settle` exercises. Reconnects with
    * exponential backoff on disconnect.
    *
@@ -706,7 +706,7 @@ class TransferEventsSubscriberImpl extends EventEmitter implements TransferEvent
   }
 
   /**
-   * Poll the Ledger API's flat-updates stream and filter for exercises
+   * Poll the Ledger API's updates stream and filter for exercises
    * of `Allocation_Settle` against our package hashes. Each match
    * becomes a `settlement:completed` event.
    *
@@ -717,7 +717,7 @@ class TransferEventsSubscriberImpl extends EventEmitter implements TransferEvent
    * events rather than raw exercise records.
    */
   private async pollLedgerApiUpdates(asset: SubscriberAsset): Promise<void> {
-    const url = `${this.config.ledgerApiUrl}/v2/updates/flats`;
+    const url = `${this.config.ledgerApiUrl}/v2/updates`;
     const headers: Record<string, string> = { 'content-type': 'application/json' };
     if (this.config.ledgerApiToken) {
       headers['authorization'] = `Bearer ${this.config.ledgerApiToken}`;
@@ -731,16 +731,21 @@ class TransferEventsSubscriberImpl extends EventEmitter implements TransferEvent
     );
 
     const body = {
-      filter: {
-        filtersByParty: Object.fromEntries(
-          this.config.subscribeAs.map((p) => [
-            p,
-            { cumulative: [{ identifierFilter: { TemplateFilter: {} } }] },
-          ]),
-        ),
+      beginExclusive: Number(resumeOffset),
+      updateFormat: {
+        includeTransactions: {
+          eventFormat: {
+            filtersByParty: Object.fromEntries(
+              this.config.subscribeAs.map((p) => [
+                p,
+                { cumulative: [{ identifierFilter: { WildcardFilter: { value: { includeCreatedEventBlob: false } } } }] },
+              ]),
+            ),
+            verbose: false,
+          },
+          transactionShape: 'TRANSACTION_SHAPE_LEDGER_EFFECTS',
+        },
       },
-      verbose: false,
-      beginExclusive: { offset: resumeOffset },
     };
 
     // No-redirect + abort timeout: a 3xx must not replay the bearer token.
@@ -763,37 +768,42 @@ class TransferEventsSubscriberImpl extends EventEmitter implements TransferEvent
       throw new Error(`Ledger API ${url} returned ${res.status}`);
     }
 
-    // Process the response chunk-by-chunk. This is a simplified shape;
-    // the real Ledger API uses gRPC server-streaming. The shape below
-    // is the JSON-API fallback used in dev / test.
-    const payload = (await res.json()) as {
-      updates?: ReadonlyArray<RawUpdate>;
-      endOffset?: string;
-    };
-    // Keep only the fields we need; let the rest of the response body GC.
-    const updates = payload.updates;
-    const endOffset = payload.endOffset;
-    if (!updates) return;
+    const rows = (await res.json()) as unknown;
+    if (!Array.isArray(rows)) return;
 
-    let maxOffset = resumeOffset;
-    for (const update of updates) {
-      const event = this.tryParseSettlementEvent(asset, update);
-      if (event) {
-        this.config.logger.info(
-          { assetKey: asset.key, allocationCid: event.allocationCid, updateId: event.updateId },
-          'Detected Allocation_Settle event',
-        );
-        this.emit('settlement:completed', event);
-      }
+    let maxOffset = Number(resumeOffset);
+    for (const row of rows) {
+      const tx = row?.update?.Transaction?.value;
+      const offset = Number(tx?.offset ?? row?.update?.OffsetCheckpoint?.value?.offset ?? 0);
       // Track highest offset seen even for non-matching updates so we
       // can skip them on resume.
-      if (update.offset && update.offset > maxOffset) {
-        maxOffset = update.offset;
+      if (offset > maxOffset) maxOffset = offset;
+      for (const ev of tx?.events ?? []) {
+        const ex = ev?.ExercisedEvent;
+        if (!ex) continue;
+        const event = this.tryParseSettlementEvent(asset, {
+          updateId: tx.updateId,
+          recordTime: tx.recordTime,
+          offset: String(tx.offset),
+          exercise: {
+            contractId: ex.contractId,
+            templateId: ex.templateId,
+            choiceName: ex.choice,
+            argument: ex.choiceArgument,
+          },
+        });
+        if (event) {
+          this.config.logger.info(
+            { assetKey: asset.key, allocationCid: event.allocationCid, updateId: event.updateId },
+            'Detected Allocation_Settle event',
+          );
+          this.emit('settlement:completed', event);
+        }
       }
     }
 
     // Persist the high-water mark.
-    const newOffset = endOffset ?? maxOffset;
+    const newOffset = String(maxOffset);
     if (newOffset !== resumeOffset) {
       try {
         await this.offsetStore.setAssetOffset(asset.key, newOffset);

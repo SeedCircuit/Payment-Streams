@@ -292,7 +292,7 @@ export async function discoverTokenStandardStreamsViaJsonApi(
       body: {
         userId: serviceUserId,
         activeAtOffset: Number(offsetValue),
-        filter: {
+        eventFormat: {
           filtersByParty: Object.fromEntries(
             config.discoveryParties.map((party) => [
               party,

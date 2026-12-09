@@ -246,7 +246,7 @@ async function queryVisibleContracts(parties) {
     body: {
       userId: config.userId,
       activeAtOffset: offset,
-      filter: { filtersByParty },
+      eventFormat: { filtersByParty },
     },
   });
 

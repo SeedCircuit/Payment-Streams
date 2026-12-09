@@ -13,7 +13,7 @@ const LIMIT_BODY = '{"code":"JSON_API_MAXIMUM_LIST_ELEMENTS_NUMBER_REACHED","cau
 
 test('only the active-contracts list-limit 413 triggers the stream fallback', () => {
   assert.equal(isAcsListLimit(413, ACS_PATH, LIMIT_BODY), true);
-  assert.equal(isAcsListLimit(413, '/v2/updates/flats', LIMIT_BODY), false);
+  assert.equal(isAcsListLimit(413, '/v2/updates', LIMIT_BODY), false);
   assert.equal(isAcsListLimit(400, ACS_PATH, LIMIT_BODY), false);
   assert.equal(isAcsListLimit(413, ACS_PATH, '{"code":"SOMETHING_ELSE"}'), false);
 });
@@ -32,7 +32,7 @@ async function withServer(onRequest, fn) {
 const row = (cid) => ({ contractEntry: { JsActiveContract: { createdEvent: { contractId: cid } } }, workflowId: '' });
 
 test('streams the full snapshot past the HTTP cap', async () => {
-  const request = { filter: { filtersByParty: {} }, activeAtOffset: 7 };
+  const request = { eventFormat: { filtersByParty: {}, verbose: false }, activeAtOffset: 7 };
   const rows = await withServer(
     (socket, received) => {
       assert.deepEqual(received, request);

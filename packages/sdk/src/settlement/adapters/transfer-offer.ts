@@ -561,7 +561,7 @@ export class TransferOfferAdapter implements SettlementAdapter {
       body: {
         userId: this.ledgerUserId,
         activeAtOffset: offset,
-        filter: {
+        eventFormat: {
           filtersByParty: {
             [senderParty]: {
               cumulative: [
@@ -577,8 +577,8 @@ export class TransferOfferAdapter implements SettlementAdapter {
               ],
             },
           },
+          verbose: true,
         },
-        verbose: true,
       },
     });
 

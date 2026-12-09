@@ -117,7 +117,7 @@ export async function listActiveContractsViaJson(
   if (!party) return [];
   const { offset } = await jsonLedger('GET', '/v2/state/ledger-end');
   const rows: any[] = await jsonLedger('POST', '/v2/state/active-contracts', {
-    filter: {
+    eventFormat: {
       filtersByParty: {
         [party]: {
           cumulative: [
@@ -129,8 +129,8 @@ export async function listActiveContractsViaJson(
           ],
         },
       },
+      verbose: false,
     },
-    verbose: false,
     activeAtOffset: offset,
   });
   return rows
@@ -364,7 +364,7 @@ export async function getFlowViaJson(
  * Synthesize a stream's event history from its current on-ledger state — the
  * SDK's `getStateBasedHistory` layer (created / withdrawn / completed /
  * cancelled / renewed, all `source:'state'`). The richer ledger-sourced
- * history needs /v2/updates trees and is a separate follow-up.
+ * history needs ledger-effects /v2/updates and is a separate follow-up.
  */
 export function synthesizeStreamHistory(stream: any): Array<Record<string, unknown>> {
   if (!stream) return [];

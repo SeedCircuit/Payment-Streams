@@ -1101,7 +1101,7 @@ async function senderHoldings(
 ): Promise<Holding[]> {
   const { offset } = await ledger(config, 'GET', '/v2/state/ledger-end');
   const rows: any[] = await ledger(config, 'POST', '/v2/state/active-contracts', {
-    filter: {
+    eventFormat: {
       filtersByParty: {
         [party]: {
           cumulative: [
@@ -1118,8 +1118,8 @@ async function senderHoldings(
           ],
         },
       },
+      verbose: false,
     },
-    verbose: false,
     activeAtOffset: offset,
   });
   return rows
@@ -1161,7 +1161,7 @@ async function activeTransferInstructions(
 ): Promise<OnLedgerInstruction[]> {
   const { offset } = await ledger(config, 'GET', '/v2/state/ledger-end');
   const rows: any[] = await ledger(config, 'POST', '/v2/state/active-contracts', {
-    filter: {
+    eventFormat: {
       filtersByParty: {
         [recipient]: {
           cumulative: [
@@ -1179,8 +1179,8 @@ async function activeTransferInstructions(
           ],
         },
       },
+      verbose: false,
     },
-    verbose: false,
     activeAtOffset: offset,
   });
   return rows
@@ -1293,8 +1293,7 @@ async function incomingOffers(config: V1LaneConfig, party: string): Promise<Rece
     }
   }
   const rows: any[] = await ledger(config, 'POST', '/v2/state/active-contracts', {
-    filter: { filtersByParty: { [party]: { cumulative } } },
-    verbose: false,
+    eventFormat: { filtersByParty: { [party]: { cumulative } }, verbose: false },
     activeAtOffset: offset,
   });
   const byCid = new Map<string, ReceivedPendingOffer>();
@@ -1329,19 +1328,20 @@ async function incomingOffers(config: V1LaneConfig, party: string): Promise<Rece
  *  TransferInstruction archive, so they are excluded.) */
 /**
  * Fetch every flat update for `party` in `[0, end]`. The JSON Ledger API caps
- * a single `/v2/updates/flats` response at 200 elements (and returns HTTP 413
+ * a single `/v2/updates` response at 200 elements (and returns HTTP 413
  * rather than truncating), so a party with a long history — e.g. a high-volume
  * operator — cannot be read in one call. This walks the offset range in
  * windows, halving the window on a 413 and advancing (and gently growing it) on
  * success, so the read completes for any party regardless of history size.
  */
 async function fetchPartyUpdates(config: V1LaneConfig, party: string, end: number): Promise<any[]> {
-  const filter = {
+  const eventFormat = {
     filtersByParty: {
       [party]: {
         cumulative: [{ identifierFilter: { WildcardFilter: { value: { includeCreatedEventBlob: false } } } }],
       },
     },
+    verbose: false,
   };
   const all: any[] = [];
   let begin = 0;
@@ -1349,11 +1349,10 @@ async function fetchPartyUpdates(config: V1LaneConfig, party: string, end: numbe
   for (let guard = 0; begin < end && guard < 100000; guard++) {
     const endInclusive = Math.min(end, begin + window);
     try {
-      const body = await ledger(config, 'POST', '/v2/updates/flats', {
+      const body = await ledger(config, 'POST', '/v2/updates', {
         beginExclusive: begin,
         endInclusive,
-        filter,
-        verbose: false,
+        updateFormat: { includeTransactions: { eventFormat, transactionShape: 'TRANSACTION_SHAPE_ACS_DELTA' } },
       });
       const rows: any[] = Array.isArray(body) ? body : (body.updates ?? []);
       all.push(...rows);
@@ -1499,7 +1498,7 @@ export async function escrowOwnedHoldings(
   if (!config.escrowParty || !holdingTemplateId) return 0;
   const { offset } = await ledger(config, 'GET', '/v2/state/ledger-end');
   const rows: any[] = await ledger(config, 'POST', '/v2/state/active-contracts', {
-    filter: {
+    eventFormat: {
       filtersByParty: {
         [config.escrowParty]: {
           cumulative: [
@@ -1511,8 +1510,8 @@ export async function escrowOwnedHoldings(
           ],
         },
       },
+      verbose: false,
     },
-    verbose: false,
     activeAtOffset: offset,
   });
   let sum = 0;
@@ -2215,26 +2214,32 @@ export async function settleCycle(
   // party's own authority (actAs=[payerParty]). Refuse to do so for a co-hosted
   // party unless custody is disclosed.
   await assertNotUndisclosedCustody(config, agreement.payerParty, prepared.ref);
-  // Submit for the transaction TREE so we can classify the outcome atomically
+  // Submit for the full transaction so we can classify the outcome atomically
   // (no Scan-ingestion lag, so no double-pay risk): a created TransferInstruction
   // means the receiver had no pre-approval, so the transfer is a pending offer
   // (funds locked, NOT delivered) rather than a completed delivery.
-  const res = await ledger(config, 'POST', '/v2/commands/submit-and-wait-for-transaction-tree', {
-    commands: [prepared.command],
-    // Deterministic per (agreement, cycle) so a crash between the committed
-    // transfer and the persisted state does not re-pay on restart: Canton
-    // deduplicates a replay of the same committed commandId. The agreementId is
-    // the stream id for a direct settle and `${escrowId}:release|deposit` for an
-    // escrow cycle, so each logical cycle has its own stable id.
-    commandId: `proxy-v1-xfer-${agreement.agreementId}-${cycleNo}${attempt ? `-r${attempt}` : ''}`,
-    actAs: [agreement.payerParty],
-    readAs: [],
-    ...(config.userId ? { userId: config.userId } : {}),
-    ...(prepared.disclosedContracts.length ? { disclosedContracts: prepared.disclosedContracts } : {}),
+  const res = await ledger(config, 'POST', '/v2/commands/submit-and-wait-for-transaction', {
+    commands: {
+      commands: [prepared.command],
+      // Deterministic per (agreement, cycle) so a crash between the committed
+      // transfer and the persisted state does not re-pay on restart: Canton
+      // deduplicates a replay of the same committed commandId. The agreementId is
+      // the stream id for a direct settle and `${escrowId}:release|deposit` for an
+      // escrow cycle, so each logical cycle has its own stable id.
+      commandId: `proxy-v1-xfer-${agreement.agreementId}-${cycleNo}${attempt ? `-r${attempt}` : ''}`,
+      actAs: [agreement.payerParty],
+      readAs: [],
+      ...(config.userId ? { userId: config.userId } : {}),
+      ...(prepared.disclosedContracts.length ? { disclosedContracts: prepared.disclosedContracts } : {}),
+    },
+    transactionFormat: {
+      eventFormat: partyWildcardFormat([agreement.payerParty]),
+      transactionShape: 'TRANSACTION_SHAPE_LEDGER_EFFECTS',
+    },
   });
-  const tree = res.transactionTree ?? res.transaction ?? res;
-  const updateId = tree?.updateId ?? res?.updateId ?? 'n/a';
-  const pendingInstructionCid = findCreatedInstructionCid(JSON.stringify(tree ?? res));
+  const tx = res?.transaction;
+  const updateId = tx?.updateId ?? 'n/a';
+  const pendingInstructionCid = findCreatedInstructionCid(JSON.stringify(tx ?? res));
   return {
     ref: prepared.ref,
     updateId,
@@ -2288,7 +2293,7 @@ async function resolveStreamAdminEvent(
     : `#canton-streams:${mod}:${ent}`;
   const { offset } = await ledger(config, 'GET', '/v2/state/ledger-end');
   const rows: any[] = await ledger(config, 'POST', '/v2/state/active-contracts', {
-    filter: {
+    eventFormat: {
       filtersByParty: {
         [party]: {
           cumulative: [
@@ -2300,8 +2305,8 @@ async function resolveStreamAdminEvent(
           ],
         },
       },
+      verbose: false,
     },
-    verbose: false,
     activeAtOffset: offset,
   });
   const matches: any[] = rows
@@ -2452,7 +2457,7 @@ async function resolveStreamRecordEvent(
     : `#canton-streams:${parts[1]}:${parts[2]}`;
   const { offset } = await ledger(config, 'GET', '/v2/state/ledger-end');
   const rows: any[] = await ledger(config, 'POST', '/v2/state/active-contracts', {
-    filter: {
+    eventFormat: {
       filtersByParty: {
         [operator]: {
           cumulative: [
@@ -2464,8 +2469,8 @@ async function resolveStreamRecordEvent(
           ],
         },
       },
+      verbose: false,
     },
-    verbose: false,
     activeAtOffset: offset,
   });
   const matches = rows
