@@ -9,6 +9,8 @@ All notable changes to Canton Payment Streams are documented here. The format is
 - **Generic multi-recipient distribution streams** — operator-hosted, non-custodial schedule records with percentage or fixed-amount destinations; paired payer `SenderSide` and destination `ReceiverSide` allocations through standard wallet flows; atomic operator settlement through `SettlementFactory_SettleBatch`; multi-period runway through `nextIterationFunding`; participant-scoped dashboard views and an integration guide.
 - Create-stream notice for assets without transfer pre-approval, pointing recurring payments to distributions.
 - Self-hosted payroll guide (`docs/integration-guide/self-hosted-payroll.md`) and a reference operator, `scripts/distribution-operator.mjs`, that creates, funds and authorizes distributions and settles each period as it falls due.
+- `CANTON_LEDGER_TOKEN_FILE` lets the proxy read an expiring ledger token from a file it re-reads on change, and `scripts/refresh-ledger-token.sh` keeps that file fresh with at most one identity-provider request a day. The reference operator accepts `LEDGER_TOKEN_FILE`. MainNet startup requires a ledger credential.
+- `PROXY_JWT_JWKS_FILE` verifies proxy JWTs against a local key set.
 
 ### Changed
 
@@ -18,6 +20,7 @@ All notable changes to Canton Payment Streams are documented here. The format is
 
 ### Fixed
 
+- Participants on Canton 3.7 (Splice 0.10): active-contract queries use `eventFormat`, update history reads `POST /v2/updates`, and settlements submit through `submit-and-wait-for-transaction`, replacing request shapes and endpoints that Canton 3.7 removed.
 - Distribution recipients can authorize in any order: each receiver account's authorization id comes from its position in the distribution, so two recipients approving before either is recorded no longer receive the same id.
 - Distribution settlements carry the usage-attribution keys (`cantonstreams.dev/ref` as `<streamId>:cycle-<n>`, and `cantonstreams.dev/app` when `CANTON_STREAMS_APP_ID` is set), and `scripts/scan-usage-report.mjs` counts each `SettlementFactory_SettleBatch` as one settlement with all of its recipients. Direct streams also fall back to `CANTON_STREAMS_APP_ID` when a stream has no `appId`.
 - Holding reads larger than the participant's HTTP list limit stream over the WebSocket active-contracts endpoint instead of failing (adds the `ws` dependency).

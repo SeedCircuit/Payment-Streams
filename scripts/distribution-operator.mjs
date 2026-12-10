@@ -6,6 +6,7 @@ const env = (key, fallback = '') => String(process.env[key] ?? fallback).trim();
 const PROXY = env('PROXY_URL', 'http://127.0.0.1:4000').replace(/\/+$/, '');
 const LEDGER = env('LEDGER_URL', 'http://127.0.0.1:7575').replace(/\/+$/, '');
 const LEDGER_TOKEN = env('LEDGER_TOKEN');
+const LEDGER_TOKEN_FILE = env('LEDGER_TOKEN_FILE');
 const LEDGER_USER = env('LEDGER_USER_ID');
 const OPERATOR = env('OPERATOR_PARTY');
 const SERVICE_TOKEN = env('PROXY_SERVICE_TOKEN');
@@ -22,6 +23,13 @@ const accountKey = (account) => `${account.owner}|${account.id ?? ''}`;
 function fail(message) {
   console.error(`error: ${message}`);
   process.exit(1);
+}
+
+function ledgerToken() {
+  if (!LEDGER_TOKEN_FILE) return LEDGER_TOKEN;
+  const token = readFileSync(LEDGER_TOKEN_FILE, 'utf8').trim();
+  if (!token) fail(`LEDGER_TOKEN_FILE ${LEDGER_TOKEN_FILE} is empty`);
+  return token;
 }
 
 function need(name, value) {
@@ -82,7 +90,8 @@ async function proxyOk(method, path, body, token, label) {
 
 function ledgerHeaders() {
   const headers = { 'Content-Type': 'application/json' };
-  if (LEDGER_TOKEN) headers.Authorization = `Bearer ${LEDGER_TOKEN}`;
+  const token = ledgerToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
   return headers;
 }
 
@@ -94,7 +103,8 @@ async function ledgerEnd() {
 
 async function activeContracts(party, identifierFilter) {
   const offset = await ledgerEnd();
-  const protocols = ['daml.ws.auth', ...(LEDGER_TOKEN ? [`jwt.token.${LEDGER_TOKEN}`] : [])];
+  const token = ledgerToken();
+  const protocols = ['daml.ws.auth', ...(token ? [`jwt.token.${token}`] : [])];
   const wsUrl = `${LEDGER.replace(/^http/, 'ws')}/v2/state/active-contracts`;
   return new Promise((resolve, reject) => {
     const events = [];

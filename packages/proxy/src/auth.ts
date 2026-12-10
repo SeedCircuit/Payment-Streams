@@ -33,6 +33,7 @@
 import type { Request } from 'express';
 import * as jose from 'jose';
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 
 /**
  * Constant-time string equality. Returns false for length mismatches
@@ -137,7 +138,12 @@ export interface AuthConfig {
  * Cached JWKS key set — initialized once on first jwt-mode request
  * via OIDC discovery.
  */
-let cachedJwks: jose.FlattenedJWSInput extends never ? never : ReturnType<typeof jose.createRemoteJWKSet> | null = null;
+type JwksResolver = (
+  protectedHeader?: jose.JWSHeaderParameters,
+  token?: jose.FlattenedJWSInput,
+) => Promise<jose.CryptoKey>;
+
+let cachedJwks: JwksResolver | null = null;
 let jwksInitPromise: Promise<void> | null = null;
 
 /** Parse auth config from environment variables. */
@@ -210,7 +216,7 @@ export class AuthError extends Error {
  * Initialize the JWKS key set from the OIDC discovery endpoint.
  * Called lazily on the first jwt-mode request.
  */
-async function ensureJwks(config: AuthConfig): Promise<ReturnType<typeof jose.createRemoteJWKSet>> {
+async function ensureJwks(config: AuthConfig): Promise<JwksResolver> {
   if (cachedJwks) return cachedJwks;
 
   if (jwksInitPromise) {
@@ -219,6 +225,13 @@ async function ensureJwks(config: AuthConfig): Promise<ReturnType<typeof jose.cr
   }
 
   jwksInitPromise = (async () => {
+    const jwksFile = process.env['PROXY_JWT_JWKS_FILE']?.trim();
+    if (jwksFile) {
+      const keySet = JSON.parse(readFileSync(jwksFile, 'utf8')) as jose.JSONWebKeySet;
+      cachedJwks = jose.createLocalJWKSet(keySet) as JwksResolver;
+      console.log(`  JWKS: using local key set ${jwksFile}`);
+      return;
+    }
     if (!config.oidcIssuer) {
       // No OIDC discovery — fall back to issuer URL for JWKS
       // Try standard JWKS endpoint: {issuer}/.well-known/jwks.json
@@ -231,7 +244,7 @@ async function ensureJwks(config: AuthConfig): Promise<ReturnType<typeof jose.cr
         );
       }
       const jwksUrl = new URL('/.well-known/jwks.json', issuerUrl);
-      cachedJwks = jose.createRemoteJWKSet(jwksUrl);
+      cachedJwks = jose.createRemoteJWKSet(jwksUrl) as JwksResolver;
       console.log(`  JWKS: using direct URL ${jwksUrl.toString()}`);
       return;
     }
@@ -258,7 +271,7 @@ async function ensureJwks(config: AuthConfig): Promise<ReturnType<typeof jose.cr
       );
     }
 
-    cachedJwks = jose.createRemoteJWKSet(new URL(discovery.jwks_uri));
+    cachedJwks = jose.createRemoteJWKSet(new URL(discovery.jwks_uri)) as JwksResolver;
     console.log(`  JWKS: cached key set from ${discovery.jwks_uri}`);
   })();
 

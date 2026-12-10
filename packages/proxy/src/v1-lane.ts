@@ -54,6 +54,7 @@ import { readFileSync, writeFileSync, existsSync, renameSync } from 'node:fs';
 import { acquireStoreLock, releaseStoreLock } from './store-lock.js';
 import { getSupportedAssets, resolveAssetForInstrument } from './assets.js';
 import { activeContractsOverWebSocket, isAcsListLimit } from './acs-stream.js';
+import { resolveLedgerToken } from './ledger-token.js';
 
 // Standardized token-standard TransferInstruction interface package NAMES. The
 // ledger ACS InterfaceFilter requires the `#package-name` form; the exercise
@@ -399,8 +400,9 @@ export async function ledger(
   path: string,
   body?: unknown,
 ): Promise<any> {
+  const token = resolveLedgerToken(config.ledgerToken);
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (config.ledgerToken) headers['Authorization'] = `Bearer ${config.ledgerToken}`;
+  if (token) headers['Authorization'] = `Bearer ${token}`;
   const res = await fetch(`${config.apiUrl}${path}`, {
     method,
     headers,
@@ -410,7 +412,7 @@ export async function ledger(
   if (!res.ok) {
     if (method === 'POST' && isAcsListLimit(res.status, path, t)) {
       try {
-        return await activeContractsOverWebSocket(config.apiUrl, config.ledgerToken, body);
+        return await activeContractsOverWebSocket(config.apiUrl, token, body);
       } catch (err) {
         throw new V1LaneError(502, 'ledger_error', `${method} ${path}: ${(err as Error).message}`);
       }

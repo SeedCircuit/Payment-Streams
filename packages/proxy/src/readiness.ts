@@ -1,3 +1,5 @@
+import { ledgerTokenFile, readTokenFile } from './ledger-token.js';
+
 type CheckStatus = 'ok' | 'error' | 'skipped';
 type OverallStatus = 'ok' | 'degraded' | 'skipped';
 
@@ -93,6 +95,16 @@ function extractPackageIdsFromEnv(env: NodeJS.ProcessEnv): string[] {
   ]);
 }
 
+function tokenFromFile(env: NodeJS.ProcessEnv): string | undefined {
+  const file = ledgerTokenFile(env);
+  if (!file) return undefined;
+  try {
+    return readTokenFile(file);
+  } catch {
+    return undefined;
+  }
+}
+
 export function createReadinessConfig(
   env: NodeJS.ProcessEnv,
   defaultToken?: string,
@@ -103,7 +115,7 @@ export function createReadinessConfig(
 
   return {
     jsonApiUrl: String(env['CANTON_JSON_API_URL'] ?? '').trim() || undefined,
-    token: String(env['CANTON_JSON_API_TOKEN'] ?? defaultToken ?? '').trim() || undefined,
+    token: String(env['CANTON_JSON_API_TOKEN'] ?? tokenFromFile(env) ?? defaultToken ?? '').trim() || undefined,
     requiredPackageIds: configuredPackageIds,
     requiredPackageNames: parseCommaSeparatedList(env['PROXY_STARTUP_REQUIRED_PACKAGE_NAMES']),
     requirePackageEndpoint: parseBoolean(env['PROXY_STARTUP_REQUIRE_PACKAGE_ENDPOINT'], false),

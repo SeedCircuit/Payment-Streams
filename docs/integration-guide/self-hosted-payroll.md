@@ -144,7 +144,7 @@ curl -fsS "$LEDGER_URL/v2/state/connected-synchronizers" -H "Authorization: Bear
 Check: ask your node which Streams packages it has vetted.
 
 ```bash
-curl -fsS -X GET "$LEDGER_URL/v2/package-vetting" \
+curl -fsS -X POST "$LEDGER_URL/v2/package-vetting/list" \
   -H "Authorization: Bearer $CANTON_ADMIN_TOKEN" -H "Content-Type: application/json" \
   -d '{"packageMetadataFilter":{"packageNamePrefixes":["canton-streams"]},
        "topologyStateFilter":{"participantIds":["<participant id>"],
@@ -233,8 +233,34 @@ For USDCx, also set `USDCX_ADMIN_PARTY`, `USDCX_REGISTRY_API_URL`, and
 
 If your identity provider has no OIDC discovery document, set
 `PROXY_JWT_ISSUER` instead of `PROXY_OIDC_ISSUER`; the proxy then reads keys
-from `<issuer>/.well-known/jwks.json`. If your tokens carry the party under a
-claim other than `party` or `sub`, set `PROXY_JWT_PARTY_CLAIM`.
+from `<issuer>/.well-known/jwks.json`. If you sign the proxy's tokens
+yourself, keep the public keys in a local JWKS file and set
+`PROXY_JWT_JWKS_FILE` to its path; the issuer and audience are still checked.
+If your tokens carry the party under a claim other than `party` or `sub`, set
+`PROXY_JWT_PARTY_CLAIM`.
+
+### Ledger tokens from your identity provider
+
+Most validators issue ledger tokens that expire, often daily. Instead of
+`CANTON_LEDGER_TOKEN`, point the proxy at a file that holds the current token:
+
+```env
+CANTON_LEDGER_TOKEN_FILE=/etc/canton-streams/ledger.token
+```
+
+The proxy re-reads the file whenever it changes, so a restart is not needed
+when the token rotates, and a restart never requests a token. Keep the file
+fresh with `scripts/refresh-ledger-token.sh`, run hourly from cron or a
+systemd timer:
+
+```bash
+scripts/refresh-ledger-token.sh /etc/canton-streams/idp.env /etc/canton-streams/ledger.token
+```
+
+`idp.env` holds `AUTH0_TOKEN_URL`, `AUTH0_CLIENT_ID`, `AUTH0_CLIENT_SECRET`
+and `AUTH0_AUDIENCE` for a client-credentials application. The script only
+asks for a token when the current one has less than an hour left, and never
+more than once in 20 hours, so a daily token costs one request a day.
 
 Start it:
 
@@ -285,6 +311,7 @@ The runner reads these environment variables:
 | `OPERATOR_TOKEN` | A token from your identity provider for the operator party |
 | `LEDGER_URL` | Your JSON Ledger API URL |
 | `LEDGER_TOKEN` | Ledger token for the service user |
+| `LEDGER_TOKEN_FILE` | File holding the ledger token, re-read on every call; use instead of `LEDGER_TOKEN` |
 | `LEDGER_USER_ID` | Service user id |
 
 Create it:
@@ -394,8 +421,10 @@ settlement update ids the runner logs.
   new runway (step 8).
 - **Changing recipients.** Create a new distribution with the new list once
   the current runway has settled.
-- **Ledger token expiry.** The proxy and runner read `CANTON_LEDGER_TOKEN` and
-  `LEDGER_TOKEN` at start. Restart both with a fresh token before it expires.
+- **Ledger token expiry.** With `CANTON_LEDGER_TOKEN_FILE` for the proxy and
+  `LEDGER_TOKEN_FILE` for the runner, both pick up each refreshed token on
+  their own. With static `CANTON_LEDGER_TOKEN` and `LEDGER_TOKEN`, restart both
+  with a fresh token before it expires.
 - **Upgrades.** A new Streams release with a new DAR repeats steps 2, 3 and 5.
 - **State.** Distributions live on your ledger. The proxy and runner keep no
   payroll state of their own, so restarting them is safe.
