@@ -141,9 +141,9 @@ async function submit(tag, actAs, commands, disclosedContracts = []) {
 async function senderHoldings(party) {
   const { offset } = await ledger('GET', '/v2/state/ledger-end');
   const rows = await ledger('POST', '/v2/state/active-contracts', {
-    filter: { filtersByParty: { [party]: { cumulative: [{ identifierFilter: { TemplateFilter: { value: {
-      templateId: config.holdingTemplateId, includeCreatedEventBlob: false } } } }] } } },
-    verbose: false, activeAtOffset: offset,
+    eventFormat: { filtersByParty: { [party]: { cumulative: [{ identifierFilter: { TemplateFilter: { value: {
+      templateId: config.holdingTemplateId, includeCreatedEventBlob: false } } } }] } }, verbose: false },
+    activeAtOffset: offset,
   });
   return rows.map((r) => r.contractEntry?.JsActiveContract).filter(Boolean)
     .filter((a) => a.createdEvent.createArgument.owner === party)
@@ -302,9 +302,9 @@ async function resolveStreamAdminCid(agreement) {
     ? config.streamAdminTemplateId : `#canton-streams:${mod}:${ent}`;
   const { offset } = await ledger('GET', '/v2/state/ledger-end');
   const rows = await ledger('POST', '/v2/state/active-contracts', {
-    filter: { filtersByParty: { [agreement.payerParty]: { cumulative: [{ identifierFilter: { TemplateFilter: { value: {
-      templateId: filterId, includeCreatedEventBlob: false } } } }] } } },
-    verbose: false, activeAtOffset: offset,
+    eventFormat: { filtersByParty: { [agreement.payerParty]: { cumulative: [{ identifierFilter: { TemplateFilter: { value: {
+      templateId: filterId, includeCreatedEventBlob: false } } } }] } }, verbose: false },
+    activeAtOffset: offset,
   });
   // Stream ids are caller-supplied and NOT globally unique, so filtering by
   // streamId alone can resolve a different stream's admin contract that the

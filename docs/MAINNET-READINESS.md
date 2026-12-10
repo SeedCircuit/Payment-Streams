@@ -12,6 +12,9 @@ Set `PROXY_DEPLOYMENT_TARGET=mainnet`. The proxy then refuses to bind unless:
 - Node runs in production mode and the service credential is high entropy.
 - Browser origins are explicit HTTPS origins.
 - Remote participant traffic uses TLS; colocated loopback traffic is allowed.
+- the participant has a ledger credential: `CANTON_LEDGER_TOKEN`, or a
+  readable `CANTON_LEDGER_TOKEN_FILE` kept fresh by
+  `scripts/refresh-ledger-token.sh`.
 - the JSON API, synchronizer, service identity, registry, and Streams package
   are explicitly configured, including the exact 64-hex Streams package id.
 - package visibility, package vetting, unknown-vetting failure, and interactive

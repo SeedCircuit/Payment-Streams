@@ -153,6 +153,7 @@ startup checks documented in [MainNet readiness](./MAINNET-READINESS.md).
 | `CANTON_JSON_API_URL`       | (required for readiness)        | Canton JSON API base URL                                       |
 | `CANTON_SYNCHRONIZER_ID`    | (required)                      | Synchronizer/domain id streams are created on                  |
 | `CANTON_STREAMS_PACKAGE_ID` | (required)                      | Vetted package id of the canton-streams DAR                    |
+| `CANTON_STREAMS_APP_ID`     | (none)                          | Your app id, stamped as `cantonstreams.dev/app` on settlements for usage reports |
 | `PROXY_AUTH_MODE`           | `jwt`                           | `jwt` (production) or `dev`; dev requires `PROXY_ALLOW_DEV_AUTH=true` |
 | `PROXY_OIDC_ISSUER`         | (none)                          | OIDC issuer URL — required when `PROXY_AUTH_MODE=jwt`          |
 | `PROXY_JWT_AUDIENCE`        | (none)                          | Expected JWT audience; required in jwt mode unless explicitly acknowledged with `PROXY_ALLOW_ANY_AUDIENCE=true` |

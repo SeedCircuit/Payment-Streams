@@ -180,6 +180,10 @@ settlement.meta["cantonstreams.dev/ref"] = "<streamId>:cycle-<n>"
 settlement.meta["cantonstreams.dev/v"]   = "1"
 ```
 
+Multi-recipient distributions carry the same keys on each period's
+`SettlementFactory_SettleBatch` (`extraArgs.meta`), and the report counts that
+batch as one settlement with all of its recipients.
+
 That's the whole integration cost of being counted: **zero** — it's automatic.
 Don't strip the keys; they're how your usage contributes to the ecosystem metrics
 (and, post-CIP-104, how burn-indexed featured-app rewards attribute to providers).

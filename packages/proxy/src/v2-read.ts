@@ -16,6 +16,7 @@
  */
 
 import { activeContractsOverWebSocket, isAcsListLimit } from './acs-stream.js';
+import { resolveLedgerToken } from './ledger-token.js';
 
 const JSON_API =(process.env['CANTON_JSON_API_URL'] ?? 'http://127.0.0.1:7575').replace(/\/+$/, '');
 const LEDGER_TOKEN = process.env['CANTON_LEDGER_TOKEN'];
@@ -37,8 +38,9 @@ export interface StreamReadFilter {
 }
 
 export async function jsonLedger(method: string, path: string, body?: unknown): Promise<any> {
+  const token = resolveLedgerToken(LEDGER_TOKEN);
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (LEDGER_TOKEN) headers['Authorization'] = `Bearer ${LEDGER_TOKEN}`;
+  if (token) headers['Authorization'] = `Bearer ${token}`;
   const res = await fetch(`${JSON_API}${path}`, {
     method,
     headers,
@@ -47,7 +49,7 @@ export async function jsonLedger(method: string, path: string, body?: unknown): 
   const t = await res.text();
   if (!res.ok) {
     if (method === 'POST' && isAcsListLimit(res.status, path, t)) {
-      return activeContractsOverWebSocket(JSON_API, LEDGER_TOKEN, body);
+      return activeContractsOverWebSocket(JSON_API, token, body);
     }
     throw new Error(`json-ledger ${path} ${res.status}: ${t.slice(0, 200)}`);
   }
@@ -117,7 +119,7 @@ export async function listActiveContractsViaJson(
   if (!party) return [];
   const { offset } = await jsonLedger('GET', '/v2/state/ledger-end');
   const rows: any[] = await jsonLedger('POST', '/v2/state/active-contracts', {
-    filter: {
+    eventFormat: {
       filtersByParty: {
         [party]: {
           cumulative: [
@@ -129,8 +131,8 @@ export async function listActiveContractsViaJson(
           ],
         },
       },
+      verbose: false,
     },
-    verbose: false,
     activeAtOffset: offset,
   });
   return rows
@@ -364,7 +366,7 @@ export async function getFlowViaJson(
  * Synthesize a stream's event history from its current on-ledger state — the
  * SDK's `getStateBasedHistory` layer (created / withdrawn / completed /
  * cancelled / renewed, all `source:'state'`). The richer ledger-sourced
- * history needs /v2/updates trees and is a separate follow-up.
+ * history needs ledger-effects /v2/updates and is a separate follow-up.
  */
 export function synthesizeStreamHistory(stream: any): Array<Record<string, unknown>> {
   if (!stream) return [];

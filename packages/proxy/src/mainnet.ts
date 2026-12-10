@@ -1,6 +1,7 @@
 import { isProductionProvider, type SigningProviderKind } from '@canton-streams/sdk';
 import type { AuthConfig } from './auth.js';
 import { parseBoolean, type ReadinessConfig } from './readiness.js';
+import { ledgerTokenFile, readTokenFile } from './ledger-token.js';
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
 
@@ -73,6 +74,22 @@ export function assertMainnetConfigSafe(
     'set CANTON_JSON_API_URL to HTTPS or a loopback URL',
   );
   requireSetting(configured(env, 'CANTON_SYNCHRONIZER_ID'), 'set CANTON_SYNCHRONIZER_ID');
+
+  const tokenFile = ledgerTokenFile(env);
+  if (tokenFile) {
+    let readable = true;
+    try {
+      readTokenFile(tokenFile);
+    } catch {
+      readable = false;
+    }
+    requireSetting(readable, `make CANTON_LEDGER_TOKEN_FILE (${tokenFile}) a readable, non-empty file`);
+  } else {
+    requireSetting(
+      configured(env, 'CANTON_LEDGER_TOKEN'),
+      'set CANTON_LEDGER_TOKEN_FILE or CANTON_LEDGER_TOKEN for the participant',
+    );
+  }
 
   const origins = String(env['ALLOWED_ORIGINS'] ?? '')
     .split(',')

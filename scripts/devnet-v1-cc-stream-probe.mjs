@@ -260,12 +260,12 @@ async function ledgerEnd() {
 async function activeContracts(party, idFilter) {
   const offset = await ledgerEnd();
   const res = await ledger('POST', '/v2/state/active-contracts', {
-    filter: {
+    eventFormat: {
       filtersByParty: {
         [party]: { cumulative: [{ identifierFilter: idFilter }] },
       },
+      verbose: false,
     },
-    verbose: false,
     activeAtOffset: offset,
   });
   const entries = Array.isArray(res) ? res : (res.activeContracts ?? []);

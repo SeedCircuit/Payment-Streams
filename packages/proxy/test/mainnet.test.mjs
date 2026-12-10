@@ -20,6 +20,7 @@ function validMainnetEnv() {
     CANTON_HOST: 'localhost',
     CANTON_JSON_API_URL: 'http://localhost:7575',
     CANTON_SYNCHRONIZER_ID: 'global-domain::1220',
+    CANTON_LEDGER_TOKEN: 'ledger-token',
     CANTON_STREAMS_PACKAGE_ID: 'a'.repeat(64),
     ALLOWED_ORIGINS: 'https://streams.example',
     REGISTRY_API_URL: 'https://scan.canton.network',
@@ -74,6 +75,25 @@ test('rejects an unsafe MainNet configuration with all actionable failures', () 
       assert.match(error.message, /remove in-process wallet private keys/);
       return true;
     },
+  );
+});
+
+test('requires a readable participant token on MainNet', () => {
+  const missing = { ...validMainnetEnv(), CANTON_LEDGER_TOKEN: '' };
+  const auth = parseWithEnv(missing);
+  assert.throws(
+    () => assertMainnetConfigSafe(missing, auth, createReadinessConfig(missing)),
+    /set CANTON_LEDGER_TOKEN_FILE or CANTON_LEDGER_TOKEN/,
+  );
+
+  const unreadable = {
+    ...validMainnetEnv(),
+    CANTON_LEDGER_TOKEN: '',
+    CANTON_LEDGER_TOKEN_FILE: '/nonexistent/ledger-token',
+  };
+  assert.throws(
+    () => assertMainnetConfigSafe(unreadable, parseWithEnv(unreadable), createReadinessConfig(unreadable)),
+    /make CANTON_LEDGER_TOKEN_FILE \(\/nonexistent\/ledger-token\) a readable, non-empty file/,
   );
 });
 

@@ -125,7 +125,7 @@ async function submitCommand({ commands, actAs }) {
 async function findActiveContractsByTemplate(party, templateId) {
   const offset = await getLedgerEnd();
   const data = await call('POST', '/v2/state/active-contracts', {
-    filter: {
+    eventFormat: {
       filtersByParty: {
         [party]: {
           cumulative: [
@@ -137,8 +137,8 @@ async function findActiveContractsByTemplate(party, templateId) {
           ],
         },
       },
+      verbose: false,
     },
-    verbose: false,
     activeAtOffset: offset,
   });
   const results = [];
