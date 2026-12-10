@@ -4,6 +4,7 @@ import {
   type WalletPickerFn,
 } from '@canton-network/dapp-sdk';
 import {
+  HAS_WALLET_GATEWAY,
   SKIP_PICKER,
   WALLET_GATEWAY_URL,
   WALLET_NAME,
@@ -76,7 +77,7 @@ const configuredGatewayAdapter = new RemoteAdapter({
 });
 
 const initOptions = {
-  defaultAdapters: [configuredGatewayAdapter],
+  defaultAdapters: HAS_WALLET_GATEWAY ? [configuredGatewayAdapter] : [],
 };
 
 // When set (by connect(walletId)), the picker auto-selects that providerId with
@@ -311,7 +312,7 @@ async function listDappSdkWallets(): Promise<StreamsWalletEntry[]> {
   };
   const announced = await discoverAnnouncedWallets();
   const seen = new Set<string>();
-  return [gateway, ...discoverInjectedWallets(), ...announced].filter(
+  return [...(HAS_WALLET_GATEWAY ? [gateway] : []), ...discoverInjectedWallets(), ...announced].filter(
     (e) => !seen.has(e.id) && seen.add(e.id),
   );
 }
@@ -541,10 +542,16 @@ export const dappSdkWalletClient: StreamsWalletClient = {
     await sdk.open();
   },
 
-  ledgerApi: (params: unknown) =>
-    (sdk as unknown as { ledgerApi(params: unknown): Promise<unknown> }).ledgerApi(
-      params,
-    ),
+  ledgerApi: (params: unknown) => {
+    const p = params as { requestMethod?: string } | null;
+    const normalized =
+      p && typeof p.requestMethod === 'string'
+        ? { ...p, requestMethod: p.requestMethod.toUpperCase() }
+        : params;
+    return (sdk as unknown as { ledgerApi(params: unknown): Promise<unknown> }).ledgerApi(
+      normalized,
+    );
+  },
 
   prepareExecuteAndWait: (params: unknown) =>
     (
@@ -552,6 +559,36 @@ export const dappSdkWalletClient: StreamsWalletClient = {
         prepareExecuteAndWait(params: unknown): Promise<unknown>;
       }
     ).prepareExecuteAndWait(params),
+
+  async signMessage(message: string) {
+    const result = await (
+      sdk as unknown as { signMessage(params: { message: string }): Promise<unknown> }
+    ).signMessage({ message });
+    return result && typeof result === 'object' && 'signature' in result
+      ? (result as { signature: unknown }).signature
+      : result;
+  },
+
+  async getSigningIdentity() {
+    const accounts = (await sdk.listAccounts()) as unknown as ReadonlyArray<{
+      primary?: boolean;
+      partyId: string;
+      publicKey?: string;
+      signingProviderId?: string;
+      disabled?: boolean;
+      networkId?: string;
+    }>;
+    const account = accounts.find((a) => a.primary) ?? accounts[0];
+    if (!account) throw new Error('No connected wallet account');
+    if (account.disabled) throw new Error('This wallet account has no usable signing key');
+    if (!account.publicKey) throw new Error('This wallet does not expose a public key, so it cannot sign in');
+    return {
+      partyId: account.partyId,
+      publicKey: account.publicKey,
+      signingProviderId: account.signingProviderId,
+      walletKind: 'dapp-sdk',
+    };
+  },
 
   describeConnectError,
 

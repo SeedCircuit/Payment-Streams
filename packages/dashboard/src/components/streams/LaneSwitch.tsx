@@ -15,6 +15,7 @@
 
 import { useNavigate } from 'react-router';
 import { useAuth } from '../../store/auth.js';
+import { useFeatures } from '../../hooks/useFeatures.js';
 
 const ROUTES = {
   streams: { v2: '/streams', v1: '/v1/streams' },
@@ -30,9 +31,10 @@ export function LaneSwitch({
 }) {
   const navigate = useNavigate();
   const { canCreateCustodyStream } = useAuth();
+  const features = useFeatures();
   // Only one delivery mode is available (e.g. a Loop wallet) → a single-option
   // dropdown is pure clutter, so hide the switch entirely.
-  if (!canCreateCustodyStream) return null;
+  if (!canCreateCustodyStream || !features.isEnabled('v2')) return null;
   return (
     <label
       style={{
@@ -62,7 +64,9 @@ export function LaneSwitch({
         <option value="v1">Direct delivery (default)</option>
         {/* Custody needs the streams DAR on the payer's participant — hide it
             from wallets that can't run it so they don't hit a doomed create. */}
-        {canCreateCustodyStream && <option value="v2">Custody (advanced)</option>}
+        {canCreateCustodyStream && features.isEnabled('v2') && (
+          <option value="v2">Custody (advanced)</option>
+        )}
       </select>
     </label>
   );

@@ -31,6 +31,7 @@
  */
 
 import type { Request } from 'express';
+import './webcrypto.js';
 import * as jose from 'jose';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -132,6 +133,7 @@ export interface AuthConfig {
   oidcIssuer: string | null;
   /** Custom JWT claim for party ID (default: tries "party", then "sub"). */
   jwtPartyClaim: string | null;
+  walletLogin: boolean;
 }
 
 /**
@@ -174,6 +176,7 @@ export function parseAuthConfig(): AuthConfig {
     jwtAudience: process.env['PROXY_JWT_AUDIENCE'] ?? null,
     oidcIssuer,
     jwtPartyClaim: process.env['PROXY_JWT_PARTY_CLAIM'] ?? null,
+    walletLogin: process.env['PROXY_WALLET_LOGIN'] === 'true',
   };
 }
 
@@ -411,8 +414,9 @@ async function authorizeUserRequest(req: Request, config: AuthConfig): Promise<A
   // available, generate a Canton HS256 JWT for the acting party.  This lets
   // the proxy authenticate with a remote participant that requires JWTs
   // without the dashboard needing to know the secret.
-  const effectiveToken =
-    token ?? (config.mode === 'dev' ? generateCantonJwt(party, [party]) : undefined);
+  const effectiveToken = config.walletLogin
+    ? undefined
+    : token ?? (config.mode === 'dev' ? generateCantonJwt(party, [party]) : undefined);
 
   return { party, token: effectiveToken, actAs: [party] };
 }

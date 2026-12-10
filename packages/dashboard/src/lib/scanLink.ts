@@ -26,7 +26,7 @@ const MAINNET_EXPLORER = 'https://ccview.io';
 const TEST_EXPLORER = 'https://testnet.ccview.io';
 
 function isMainnet(): boolean {
-  const n = (env.VITE_PARTYLAYER_NETWORK ?? 'testnet').toLowerCase();
+  const n = (env.VITE_WALLET_NETWORK ?? env.VITE_PARTYLAYER_NETWORK ?? 'testnet').toLowerCase();
   return n === 'mainnet' || n === 'main';
 }
 

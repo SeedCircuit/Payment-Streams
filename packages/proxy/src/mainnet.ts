@@ -2,6 +2,7 @@ import { isProductionProvider, type SigningProviderKind } from '@canton-streams/
 import type { AuthConfig } from './auth.js';
 import { parseBoolean, type ReadinessConfig } from './readiness.js';
 import { ledgerTokenFile, readTokenFile } from './ledger-token.js';
+import { MAINNET_FORBIDDEN_FEATURES, parseFeatures } from './features.js';
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
 
@@ -154,6 +155,24 @@ export function assertMainnetConfigSafe(
       'enable PROXY_AUTO_WITHDRAW_USE_SIGNING_PROVIDER for auto-withdraw',
     );
   }
+
+  requireSetting(auth.walletLogin, 'set PROXY_WALLET_LOGIN=true so users prove party ownership by wallet signature');
+  for (const name of ['PROXY_JWT_JWKS_FILE', 'PROXY_SESSION_SIGNING_KEY_FILE', 'PROXY_LOGIN_DOMAIN', 'V1_OPERATOR_PARTY', 'PROXY_DISTRIBUTION_OPERATOR']) {
+    requireSetting(configured(env, name), `set ${name}`);
+  }
+  requireSetting(
+    String(env['PROXY_LOGIN_NETWORK'] ?? '').trim().toLowerCase() === 'mainnet',
+    'set PROXY_LOGIN_NETWORK=mainnet',
+  );
+  requireSetting(configured(env, 'PROXY_FEATURES'), 'set PROXY_FEATURES explicitly');
+  try {
+    const enabled = parseFeatures(env);
+    const forbidden = MAINNET_FORBIDDEN_FEATURES.filter((f) => enabled.has(f));
+    requireSetting(forbidden.length === 0, `remove ${forbidden.join(', ')} from PROXY_FEATURES`);
+  } catch (err) {
+    failures.push((err as Error).message);
+  }
+  requireSetting(!configured(env, 'ESCROW_PARTY'), 'remove ESCROW_PARTY: the custodial vault lane is not offered on MainNet');
 
   if (configured(env, 'ESCROW_PARTY')) {
     requireSetting(

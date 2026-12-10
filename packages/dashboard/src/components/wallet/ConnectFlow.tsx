@@ -15,6 +15,7 @@ import { useState, type CSSProperties } from 'react';
 import { AlertCircle, ChevronRight, KeyRound, RefreshCw, Wallet } from 'lucide-react';
 import { useAuth } from '../../store/auth.js';
 import { walletClient } from '../../store/wallet/index.js';
+import { ALLOW_DEV_CREDENTIALS } from '../../store/wallet/config.js';
 import { Signing } from './Signing.js';
 import { WalletPicker } from './WalletPicker.js';
 
@@ -203,7 +204,7 @@ export function ConnectFlow() {
                   color: 'var(--fg)',
                 }}
               >
-                {showReconnect ? 'Welcome back' : 'Connect wallet'}
+                {auth.needsSignIn ? 'Sign in' : showReconnect ? 'Welcome back' : 'Connect wallet'}
               </h2>
               <p
                 style={{
@@ -212,7 +213,9 @@ export function ConnectFlow() {
                   color: 'var(--fg-4)',
                 }}
               >
-                {showReconnect
+                {auth.needsSignIn
+                  ? 'Sign a message to prove you own this party'
+                  : showReconnect
                   ? 'Reconnect your wallet to continue'
                   : walletClient.capabilities.hostedMultiWallet
                     ? `${walletClient.name} · pick a wallet`
@@ -221,11 +224,36 @@ export function ConnectFlow() {
             </div>
           </div>
 
-          {auth.isConnecting ? (
+          {auth.isSigningIn ? (
+            <Signing
+              label="Sign in your wallet"
+              subLabel="The message only proves you control this party. It does not move funds."
+            />
+          ) : auth.isConnecting ? (
             <Signing
               label="Confirm in your wallet"
               subLabel="The picker will open in a new window if not already shown."
             />
+          ) : auth.needsSignIn ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void auth.signIn()}
+                style={{ width: '100%', padding: '10px 14px', fontSize: 14 }}
+              >
+                <KeyRound size={14} /> Sign to continue
+                <ChevronRight size={14} style={{ marginLeft: 'auto' }} />
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void auth.disconnect()}
+                style={{ width: '100%' }}
+              >
+                Use a different wallet
+              </button>
+            </div>
           ) : showReconnect ? (
             <ReconnectCard
               party={auth.rememberedParty}
@@ -267,6 +295,7 @@ export function ConnectFlow() {
             </div>
           )}
 
+          {ALLOW_DEV_CREDENTIALS && (
           <div
             style={{
               marginTop: 18,
@@ -335,6 +364,7 @@ export function ConnectFlow() {
               </form>
             )}
           </div>
+          )}
 
           <div
             style={{

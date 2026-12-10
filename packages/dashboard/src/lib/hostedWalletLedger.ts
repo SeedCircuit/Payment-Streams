@@ -68,6 +68,7 @@ import {
   SettlementMode,
 } from '@canton-streams/sdk/browser';
 import { walletClient } from '../store/wallet/index.js';
+import { PROXY_AUTH } from '../store/wallet/config.js';
 
 /**
  * Canton Streams main-package template references, in the
@@ -119,9 +120,17 @@ interface AcsCreatedEvent {
  */
 export function isHostedLedgerAvailable(): boolean {
   return Boolean(
-    walletClient.capabilities.hostedMultiWallet &&
+    (walletClient.capabilities.hostedMultiWallet || PROXY_AUTH === 'wallet-session') &&
       walletClient.capabilities.ledgerApi &&
       typeof walletClient.ledgerApi === 'function',
+  );
+}
+
+function usesPrepareExecute(): boolean {
+  return (
+    !walletClient.capabilities.hostedMultiWallet &&
+    walletClient.capabilities.prepareExecuteAndWait &&
+    typeof walletClient.prepareExecuteAndWait === 'function'
   );
 }
 
@@ -420,6 +429,7 @@ export async function submitAndWait(
      * participant doesn't host (e.g. a token-standard transfer factory + its
      * registry context). Required for the V1 `TransferFactory_Transfer`. */
     readonly disclosedContracts?: ReadonlyArray<Record<string, unknown>>;
+    readonly synchronizerId?: string;
   },
 ): Promise<unknown> {
   if (!isHostedLedgerAvailable()) {
@@ -430,6 +440,28 @@ export async function submitAndWait(
   // rejected by the participant as a duplicate command.
   const commandId =
     options?.commandId ?? `dashboard-${party.slice(0, 8)}-${Date.now()}`;
+  if (usesPrepareExecute()) {
+    const synchronizerId =
+      options?.synchronizerId ??
+      options?.disclosedContracts
+        ?.map((d) => d['synchronizerId'])
+        .find((v): v is string => typeof v === 'string' && v.length > 0);
+    const res = (await walletClient.prepareExecuteAndWait!({
+      commands,
+      commandId,
+      actAs: [party],
+      readAs: [party],
+      ...(options?.disclosedContracts && options.disclosedContracts.length > 0
+        ? { disclosedContracts: options.disclosedContracts }
+        : {}),
+      ...(synchronizerId ? { synchronizerId } : {}),
+    })) as { tx?: { commandId?: string; payload?: { updateId?: string; completionOffset?: unknown } } } | null;
+    return {
+      updateId: res?.tx?.payload?.updateId,
+      completionOffset: res?.tx?.payload?.completionOffset,
+      commandId: res?.tx?.commandId ?? commandId,
+    };
+  }
   const body = {
     commands,
     commandId,

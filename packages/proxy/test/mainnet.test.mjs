@@ -28,6 +28,14 @@ function validMainnetEnv() {
     PROXY_STARTUP_REQUIRE_VETTED_PACKAGES: 'true',
     PROXY_STARTUP_FAIL_ON_UNKNOWN_PACKAGE_VETTING: 'true',
     PROXY_STARTUP_REQUIRE_INTERACTIVE_SUBMISSION_ENDPOINT: 'true',
+    PROXY_WALLET_LOGIN: 'true',
+    PROXY_JWT_JWKS_FILE: '/etc/streams/jwks.json',
+    PROXY_SESSION_SIGNING_KEY_FILE: '/etc/streams/session.pem',
+    PROXY_LOGIN_DOMAIN: 'streams.example',
+    PROXY_LOGIN_NETWORK: 'mainnet',
+    PROXY_FEATURES: 'v1,inbox,distributions',
+    V1_OPERATOR_PARTY: 'operator::1220',
+    PROXY_DISTRIBUTION_OPERATOR: 'operator::1220',
   };
 }
 
@@ -127,4 +135,33 @@ test('rejects the dev-only wallet gateway signing provider on MainNet', () => {
     { PROXY_DEPLOYMENT_TARGET: 'mainnet' },
     'participant',
   ));
+});
+
+test('requires wallet sign-in and the MainNet feature set', () => {
+  const env = {
+    ...validMainnetEnv(),
+    PROXY_WALLET_LOGIN: '',
+    PROXY_LOGIN_NETWORK: 'testnet',
+    PROXY_FEATURES: 'v1,vault,v2,hosted-submit',
+    V1_OPERATOR_PARTY: '',
+  };
+  const auth = parseWithEnv(env);
+  const readiness = createReadinessConfig(env, auth.serviceToken ?? undefined);
+  assert.throws(
+    () => assertMainnetConfigSafe(env, auth, readiness),
+    (error) => {
+      assert.match(error.message, /set PROXY_WALLET_LOGIN=true/);
+      assert.match(error.message, /set PROXY_LOGIN_NETWORK=mainnet/);
+      assert.match(error.message, /remove vault, v2, hosted-submit from PROXY_FEATURES/);
+      assert.match(error.message, /set V1_OPERATOR_PARTY/);
+      return true;
+    },
+  );
+});
+
+test('rejects an unknown feature name on MainNet', () => {
+  const env = { ...validMainnetEnv(), PROXY_FEATURES: 'v1,teleport' };
+  const auth = parseWithEnv(env);
+  const readiness = createReadinessConfig(env, auth.serviceToken ?? undefined);
+  assert.throws(() => assertMainnetConfigSafe(env, auth, readiness), /unknown feature "teleport"/);
 });

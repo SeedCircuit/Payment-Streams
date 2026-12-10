@@ -51,6 +51,7 @@
 
 import { walletClient } from '../store/wallet/index.js';
 import { stashLoopSession } from '../store/wallet/loopSessionVault.js';
+import { WALLET_NETWORK } from '../store/wallet/config.js';
 
 export interface LoopHolding {
   /** Loop's instrument admin party + canonical id — the (admin, id)
@@ -112,7 +113,7 @@ const LOOP_API_URLS: Record<string, string> = {
  * `Connection` constructor switch statement.
  */
 function loopNetworkFromCaip2(networkId: string | undefined): string {
-  if (!networkId) return 'devnet';
+  if (!networkId) return loopNetworkFromCaip2(WALLET_NETWORK || 'devnet');
   const lower = networkId.toLowerCase();
   if (lower.includes('main')) return 'mainnet';
   if (lower.includes('test')) return 'testnet';

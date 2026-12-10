@@ -4,6 +4,13 @@ All notable changes to Canton Payment Streams are documented here. The format is
 
 ## [Unreleased]
 
+### Added
+
+- **Wallet sign-in.** With `PROXY_WALLET_LOGIN=true` a user proves control of their party by signing a one-time proxy challenge in their wallet; the proxy checks the key against the party's namespace and issues a short-lived session token (`/api/auth/challenge`, `/api/auth/verify`, `/api/auth/session`). The dashboard signs in automatically after connecting when built with `VITE_PROXY_AUTH=wallet-session`. See the wallet sign-in guide.
+- `PROXY_FEATURES` limits the route families a deployment serves; `/api/health` reports enabled features and the auth mode, and the dashboard hides switched-off pages.
+- dApp SDK wallets submit through `prepareExecuteAndWait`, so wallet-signed streams, inbox and distributions work with any CIP-103 wallet, not only Loop.
+- MainNet startup requires wallet sign-in, an explicit feature list without custody, flows, V2, policies or hosted submits, and explicit operator parties. A MainNet dashboard build fails on devnet, testnet or localhost settings.
+
 ## [1.1.0] - 2026-12-10
 
 ### Added

@@ -11,6 +11,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -23,7 +24,15 @@ import {
   type StreamsWalletStatus,
   type WalletLayer,
 } from './wallet/index.js';
-import { RESTORE_TIMEOUT_MS } from './wallet/config.js';
+import { ALLOW_DEV_CREDENTIALS, PROXY_AUTH, RESTORE_TIMEOUT_MS } from './wallet/config.js';
+import {
+  clearProxySession,
+  loadProxySession,
+  SESSION_EXPIRED_EVENT,
+  signInWithWallet,
+  type ProxySession,
+} from './proxySession.js';
+import { safeProxyUrl, useConnectionStore } from './connection.js';
 import { hasRestorableSession } from './wallet/swkSession.js';
 import { hasVaultedLoopSession } from './wallet/loopSessionVault.js';
 
@@ -119,6 +128,11 @@ interface AuthContextValue {
   readonly rememberedParty: string | null;
   /** Remembered wallet id to pass back to `connect()` on reconnect. */
   readonly rememberedWalletId: string | undefined;
+
+  readonly walletSessionMode: boolean;
+  readonly needsSignIn: boolean;
+  readonly isSigningIn: boolean;
+  readonly signIn: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -128,6 +142,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [accounts, setAccounts] = useState<readonly StreamsWalletAccount[]>([]);
   const [isConnecting, setIsConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const walletSessionMode = PROXY_AUTH === 'wallet-session';
+  const [proxySession, setProxySession] = useState<ProxySession | null>(null);
+  const [isSigningIn, setIsSigningIn] = useState(false);
+  const [signInError, setSignInError] = useState<string | null>(null);
+  const autoSignIn = useRef(false);
+  const { proxyUrl } = useConnectionStore();
 
   // Hold a neutral splash on first paint only while a session we can actually
   // restore silently is being re-adopted. A Loop-only hint is not restorable
@@ -296,7 +316,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setError(result.reason ?? 'Wallet connection rejected');
         return;
       }
-      await finish();
+      if (await finish()) autoSignIn.current = true;
     } catch (err) {
       setError(await walletClient.describeConnectError(err));
     } finally {
@@ -318,9 +338,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setRememberedParty(null);
     setConnectedWalletId(undefined);
     clearSession();
+    clearProxySession();
+    setProxySession(null);
+    setSignInError(null);
+    autoSignIn.current = false;
   }, []);
 
   const setDevCredentials = useCallback((token: string, party: string) => {
+    if (!ALLOW_DEV_CREDENTIALS) return;
     setDevToken(token);
     setDevParty(party);
     try {
@@ -395,16 +420,75 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, [hostedConnected]);
 
+  const signIn = useCallback(async () => {
+    if (!walletSessionMode || isSigningIn) return;
+    setIsSigningIn(true);
+    setSignInError(null);
+    try {
+      const session = await signInWithWallet(safeProxyUrl(proxyUrl), walletClient);
+      setProxySession(session);
+    } catch (err) {
+      console.warn('wallet sign-in failed', err);
+      setSignInError(err instanceof Error ? err.message : 'Wallet sign-in failed');
+    } finally {
+      setIsSigningIn(false);
+    }
+  }, [walletSessionMode, isSigningIn, proxyUrl]);
+
+  useEffect(() => {
+    if (!walletSessionMode) return;
+    if (!walletConnected || !walletParty) return;
+    if (proxySession && proxySession.party === walletParty) return;
+    const stored = loadProxySession(walletParty);
+    if (stored) {
+      setProxySession(stored);
+      return;
+    }
+    if (proxySession) {
+      clearProxySession();
+      setProxySession(null);
+    }
+    if (autoSignIn.current) {
+      autoSignIn.current = false;
+      void signIn();
+    }
+  }, [walletSessionMode, walletConnected, walletParty, proxySession, signIn]);
+
+  useEffect(() => {
+    if (!walletSessionMode) return;
+    const onExpired = () => setProxySession(null);
+    window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
+  }, [walletSessionMode]);
+
+  const sessionToken =
+    walletSessionMode &&
+    walletConnected &&
+    proxySession &&
+    proxySession.party === connectedParty &&
+    proxySession.expiresAt > Date.now()
+      ? proxySession.token
+      : null;
+
   // Wallet session takes precedence; dev-mode fills the gap only when
   // no real wallet is connected.
-  const token = walletConnected ? walletToken : devToken;
-  const party = walletConnected ? connectedParty : devParty;
-  const devMode = !walletConnected && Boolean(devToken && devParty);
+  const devAllowed = ALLOW_DEV_CREDENTIALS;
+  const token = walletConnected
+    ? walletSessionMode
+      ? sessionToken
+      : walletToken
+    : devAllowed
+      ? devToken
+      : null;
+  const party = walletConnected ? connectedParty : devAllowed ? devParty : null;
+  const devMode = devAllowed && !walletConnected && Boolean(devToken && devParty);
+  const needsSignIn = walletSessionMode && walletConnected && Boolean(connectedParty) && !sessionToken;
 
   // Hosted wallets may route ledger access through their own provider rather
   // than exposing a bearer token to the dApp. Treat a connected hosted wallet
   // with a party id as an authenticated dashboard session.
   const hostedWalletAuth =
+    !walletSessionMode &&
     walletConnected &&
     walletClient.capabilities.hostedMultiWallet &&
     !walletToken &&
@@ -449,7 +533,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       isAuthenticated,
       isConnecting,
       isRestoring,
-      error,
+      error: needsSignIn ? signInError ?? error : error,
       connect,
       disconnect,
       clearCredentials: () => {
@@ -461,6 +545,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       canReconnect,
       rememberedParty,
       rememberedWalletId: connectedWalletId,
+      walletSessionMode,
+      needsSignIn,
+      isSigningIn,
+      signIn,
     }),
     [
       token,
@@ -472,6 +560,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       isConnecting,
       isRestoring,
       error,
+      signInError,
       connect,
       disconnect,
       devMode,
@@ -480,6 +569,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       canReconnect,
       rememberedParty,
       connectedWalletId,
+      walletSessionMode,
+      needsSignIn,
+      isSigningIn,
+      signIn,
     ],
   );
 
