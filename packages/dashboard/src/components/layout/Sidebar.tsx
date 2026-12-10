@@ -10,11 +10,13 @@ import { Icons } from '../primitives/Icons.js';
 import { Avatar } from '../primitives/Avatar.js';
 import { Copyable } from '../primitives/Copyable.js';
 import { useAuth } from '../../store/auth.js';
+import { useFeatures, type ProxyFeature } from '../../hooks/useFeatures.js';
 import { useStreamsV1 } from '../../hooks/useStreams.js';
 
 interface NavItem {
   readonly route: string;
   readonly label: string;
+  readonly feature?: ProxyFeature;
   readonly icon: keyof typeof Icons;
   readonly badgeKey?: 'inbox';
   readonly divider?: false;
@@ -30,9 +32,9 @@ type NavEntry = NavItem | NavDivider;
 const NAV: ReadonlyArray<NavEntry> = [
   { route: '/', label: 'Dashboard', icon: 'Dashboard' },
   { route: '/streams', label: 'Streams', icon: 'Stream' },
-  { route: '/distributions', label: 'Distributions', icon: 'Layers' },
-  { route: '/v1/escrows', label: 'Vault', icon: 'Lock' },
-  { route: '/inbox', label: 'Inbox', icon: 'Inbox', badgeKey: 'inbox' },
+  { route: '/distributions', label: 'Distributions', icon: 'Layers', feature: 'distributions' },
+  { route: '/v1/escrows', label: 'Vault', icon: 'Lock', feature: 'vault' },
+  { route: '/inbox', label: 'Inbox', icon: 'Inbox', badgeKey: 'inbox', feature: 'inbox' },
   { divider: true },
   { route: '/settings', label: 'Settings', icon: 'Settings' },
 ];
@@ -40,6 +42,7 @@ const NAV: ReadonlyArray<NavEntry> = [
 export function Sidebar() {
   const location = useLocation();
   const auth = useAuth();
+  const features = useFeatures();
   const [mobileOpen, setMobileOpen] = useState(false);
 
   // Inbox badge = number of INCOMING streams where this party is the recipient
@@ -99,6 +102,7 @@ export function Sidebar() {
               );
             }
             const navItem = item as NavItem;
+            if (navItem.feature && !features.isEnabled(navItem.feature)) return null;
             const Icon = Icons[navItem.icon];
             const p = location.pathname;
             const isActive =

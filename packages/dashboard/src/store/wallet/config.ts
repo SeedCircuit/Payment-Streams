@@ -26,6 +26,16 @@ export const SHOW_FULL_CATALOG =
 export const WALLET_GATEWAY_URL =
   env.VITE_WALLET_GATEWAY_URL ?? 'http://localhost:3030/api/v0/dapp';
 
+export const HAS_WALLET_GATEWAY = WALLET_GATEWAY_URL.trim().length > 0;
+
+export type ProxyAuthMode = 'legacy' | 'wallet-session';
+
+export const PROXY_AUTH: ProxyAuthMode =
+  env.VITE_PROXY_AUTH === 'wallet-session' ? 'wallet-session' : 'legacy';
+
+export const ALLOW_DEV_CREDENTIALS =
+  PROXY_AUTH === 'legacy' || env.VITE_ALLOW_DEV_CREDENTIALS === 'true';
+
 export const WALLET_NAME =
   env.VITE_WALLET_NAME ?? 'Splice Amulet Wallet';
 

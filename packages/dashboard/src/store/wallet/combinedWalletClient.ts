@@ -366,6 +366,18 @@ export const combinedWalletClient: StreamsWalletClient = {
     return c.prepareExecuteAndWait(params);
   },
 
+  async signMessage(message: string) {
+    const c = activeClient();
+    if (!c?.signMessage) throw new Error('The connected wallet cannot sign messages');
+    return c.signMessage(message);
+  },
+
+  async getSigningIdentity() {
+    const c = activeClient();
+    if (!c?.getSigningIdentity) throw new Error('The connected wallet cannot sign in');
+    return c.getSigningIdentity();
+  },
+
   async describeConnectError(err: unknown): Promise<string> {
     const c = activeClient();
     if (c) return c.describeConnectError(err);

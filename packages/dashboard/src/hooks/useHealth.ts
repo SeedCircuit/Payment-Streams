@@ -9,6 +9,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { useConnectionStore, safeProxyUrl } from '../store/connection.js';
 import { walletClient } from '../store/wallet/index.js';
+import { PROXY_AUTH } from '../store/wallet/config.js';
 import { useAuth } from '../store/auth.js';
 
 export interface HealthResponse {
@@ -55,6 +56,7 @@ export function useHealth() {
   // chip shows the actual network rather than a confusing "proxy
   // unreachable" error.
   const isHostedWallet =
+    PROXY_AUTH === 'legacy' &&
     !token &&
     walletClient.capabilities.hostedMultiWallet &&
     walletClient.capabilities.ledgerApi;

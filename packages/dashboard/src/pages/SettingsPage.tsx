@@ -2,6 +2,7 @@
 
 import { useState, type CSSProperties } from 'react';
 import { Shield, Wifi, WifiOff, AlertTriangle } from 'lucide-react';
+import { ALLOW_DEV_CREDENTIALS } from '../store/wallet/config.js';
 import { useAuth } from '../store/auth.js';
 import { useHealth } from '../hooks/useHealth.js';
 import {
@@ -316,6 +317,7 @@ export function ConnectForm() {
         </p>
       )}
 
+      {ALLOW_DEV_CREDENTIALS && (<>
       <button
         type="button"
         onClick={() => setShowDev((v) => !v)}
@@ -373,6 +375,7 @@ export function ConnectForm() {
           </p>
         </div>
       )}
+      </>)}
     </div>
   );
 }

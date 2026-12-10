@@ -160,6 +160,8 @@ import {
   recordDistributionSettlementViaJson,
   type DistributionRecordView,
 } from './distribution.js';
+import { featureForPath, featureMap, parseFeatures } from './features.js';
+import { WalletLogin, WalletLoginError, walletLoginEnabled } from './wallet-login.js';
 
 // ---------------------------------------------------------------------------
 // Configuration from environment
@@ -337,6 +339,82 @@ if (!RATE_LIMIT_DISABLED) {
   }, RATE_LIMIT_WINDOW_MS);
   sweep.unref?.();
 }
+
+const ENABLED_FEATURES = parseFeatures(process.env);
+app.use((req, res, next) => {
+  const feature = featureForPath(req.path);
+  if (feature && !ENABLED_FEATURES.has(feature)) {
+    return res.status(404).json({ error: 'feature_disabled', feature });
+  }
+  next();
+});
+
+let walletLogin: WalletLogin | null = null;
+const LOGIN_RATE_LIMIT_MAX = parseInt(process.env['PROXY_LOGIN_RATE_LIMIT_MAX'] ?? '20', 10);
+const loginBuckets = new Map<string, { count: number; resetAt: number }>();
+app.use('/api/auth', (req, res, next) => {
+  if (!walletLogin) return res.status(404).json({ error: 'wallet_login_disabled' });
+  const key = req.ip ?? req.socket.remoteAddress ?? 'unknown';
+  const now = Date.now();
+  const bucket = loginBuckets.get(key);
+  if (!bucket || now >= bucket.resetAt) {
+    if (loginBuckets.size > 50_000) loginBuckets.clear();
+    loginBuckets.set(key, { count: 1, resetAt: now + 60_000 });
+    return next();
+  }
+  bucket.count += 1;
+  if (bucket.count > LOGIN_RATE_LIMIT_MAX) {
+    res.setHeader('Retry-After', Math.ceil((bucket.resetAt - now) / 1000));
+    return res.status(429).json({ error: 'rate_limit_exceeded' });
+  }
+  next();
+});
+
+function sendLoginError(res: express.Response, err: unknown, operation: string): void {
+  if (err instanceof WalletLoginError) {
+    res.status(err.statusCode).json({ error: err.message, reason: err.reason });
+    return;
+  }
+  handleError(res, err, operation);
+}
+
+app.post('/api/auth/challenge', (req, res) => {
+  try {
+    res.json(walletLogin!.challenge(String(req.body?.party ?? '')));
+  } catch (err) {
+    sendLoginError(res, err, 'auth-challenge');
+  }
+});
+
+app.post('/api/auth/verify', async (req, res) => {
+  try {
+    const body = req.body ?? {};
+    const session = await walletLogin!.verify({
+      challengeId: String(body.challengeId ?? ''),
+      party: String(body.party ?? ''),
+      publicKey: String(body.publicKey ?? ''),
+      signature: body.signature,
+      signingProviderId: body.signingProviderId ? String(body.signingProviderId) : undefined,
+      walletKind: body.walletKind ? String(body.walletKind) : undefined,
+    });
+    logger.info({ walletKind: body.walletKind ?? 'unknown', variant: session.variant }, 'wallet sign-in');
+    res.json({ token: session.token, party: session.party, expiresAt: session.expiresAt });
+  } catch (err) {
+    if (err instanceof WalletLoginError) {
+      logger.warn({ walletKind: req.body?.walletKind ?? 'unknown', reason: err.reason }, 'wallet sign-in rejected');
+    }
+    sendLoginError(res, err, 'auth-verify');
+  }
+});
+
+app.get('/api/auth/session', async (req, res) => {
+  try {
+    const auth = await authorizeRequest(req, 'query', authConfig);
+    res.json({ party: auth.party });
+  } catch (err) {
+    handleError(res, err, 'auth-session');
+  }
+});
 
 /**
  * Authorize a request and return both the ledger client and resolved caller.
@@ -3075,6 +3153,13 @@ app.get('/api/health', (_req, res) => {
       streamsPackageId: process.env['CANTON_STREAMS_PACKAGE_ID'] ?? null,
     },
     readiness: startupReadiness,
+    features: featureMap(ENABLED_FEATURES),
+    auth: {
+      mode: authConfig.mode,
+      walletLogin: Boolean(walletLogin),
+      domain: process.env['PROXY_LOGIN_DOMAIN'] ?? null,
+      network: process.env['PROXY_LOGIN_NETWORK'] ?? null,
+    },
   });
 });
 
@@ -3107,6 +3192,10 @@ async function start(): Promise<void> {
   const readinessConfig = createReadinessConfig(process.env, authConfig.serviceToken ?? undefined);
   assertMainnetConfigSafe(process.env, authConfig, readinessConfig);
   startupReadiness = await runStartupReadinessChecks(readinessConfig);
+  if (walletLoginEnabled(process.env)) {
+    walletLogin = await WalletLogin.create(process.env);
+    logger.info({ domain: process.env['PROXY_LOGIN_DOMAIN'] }, 'Wallet sign-in enabled');
+  }
 
   if (startupReadiness.status === 'degraded') {
     logger.error({ readiness: startupReadiness }, 'Startup readiness checks failed');

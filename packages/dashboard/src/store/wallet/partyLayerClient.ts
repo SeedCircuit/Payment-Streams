@@ -37,7 +37,9 @@ type PartyLayerClientLike = {
   listWallets: (filter?: unknown) => Promise<WalletInfoLike[]>;
   getAdapter: (walletId: string) => {
     detectInstalled?: () => Promise<{ installed: boolean }>;
+    currentProvider?: { public_key?: string } | null;
   } | undefined;
+  signMessage: (params: { message: string }) => Promise<{ signature: unknown } | unknown>;
   getActiveSession: () => Promise<{
     sessionId: string;
     walletId: string;
@@ -450,6 +452,23 @@ export const partyLayerWalletClient: StreamsWalletClient = {
   async ledgerApi(params: unknown) {
     const client = await ensureClient();
     return client.ledgerApi(params);
+  },
+
+  async signMessage(message: string) {
+    const client = await ensureClient();
+    const result = await client.signMessage({ message });
+    return result && typeof result === 'object' && 'signature' in result
+      ? (result as { signature: unknown }).signature
+      : result;
+  },
+
+  async getSigningIdentity() {
+    const client = await ensureClient();
+    const session = await client.getActiveSession();
+    if (!session) throw new Error('No connected wallet');
+    const publicKey = client.getAdapter(session.walletId)?.currentProvider?.public_key;
+    if (!publicKey) throw new Error('This wallet does not expose a public key, so it cannot sign in');
+    return { partyId: session.partyId, publicKey, walletKind: session.walletId };
   },
 
   async describeConnectError(err: unknown): Promise<string> {

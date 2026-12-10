@@ -19,28 +19,29 @@ import { ExecutionLogsPage } from './pages/ExecutionLogsPage.js';
 import { ExecutorStatusPage } from './pages/ExecutorStatusPage.js';
 import { DistributionsPage } from './pages/DistributionsPage.js';
 import { NotFoundPage } from './pages/NotFoundPage.js';
+import { FeatureGate } from './components/common/FeatureGate.js';
 
 export function AppRoutes() {
   return (
     <Routes>
       <Route element={<AppShell />}>
         <Route path="/" element={<DashboardPage />} />
-        <Route path="/streams" element={<StreamsPage />} />
-        <Route path="/streams/:sender/:streamId" element={<StreamDetailPage />} />
-        <Route path="/create" element={<CreateStreamPage />} />
-        <Route path="/v1/streams" element={<V1StreamsPage />} />
-        <Route path="/v1/streams/:id" element={<V1StreamDetailPage />} />
-        <Route path="/v1/create" element={<CreateStreamV1Page />} />
-        <Route path="/v1/escrows" element={<EscrowsPage />} />
-        <Route path="/v1/escrows/create" element={<CreateEscrowPage />} />
-        <Route path="/v1/escrows/:id" element={<EscrowDetailPage />} />
-        <Route path="/flows" element={<FlowsPage />} />
-        <Route path="/distributions" element={<DistributionsPage />} />
-        <Route path="/batch" element={<BatchPage />} />
-        <Route path="/inbox" element={<InboxPage />} />
-        <Route path="/policies" element={<PoliciesPage />} />
-        <Route path="/execution-logs" element={<ExecutionLogsPage />} />
-        <Route path="/executor" element={<ExecutorStatusPage />} />
+        <Route path="/streams" element={<FeatureGate feature="v2" fallbackTo="/v1/streams"><StreamsPage /></FeatureGate>} />
+        <Route path="/streams/:sender/:streamId" element={<FeatureGate feature="v2" fallbackTo="/v1/streams"><StreamDetailPage /></FeatureGate>} />
+        <Route path="/create" element={<FeatureGate feature="v2" fallbackTo="/v1/create"><CreateStreamPage /></FeatureGate>} />
+        <Route path="/v1/streams" element={<FeatureGate feature="v1"><V1StreamsPage /></FeatureGate>} />
+        <Route path="/v1/streams/:id" element={<FeatureGate feature="v1"><V1StreamDetailPage /></FeatureGate>} />
+        <Route path="/v1/create" element={<FeatureGate feature="v1"><CreateStreamV1Page /></FeatureGate>} />
+        <Route path="/v1/escrows" element={<FeatureGate feature="vault"><EscrowsPage /></FeatureGate>} />
+        <Route path="/v1/escrows/create" element={<FeatureGate feature="vault"><CreateEscrowPage /></FeatureGate>} />
+        <Route path="/v1/escrows/:id" element={<FeatureGate feature="vault"><EscrowDetailPage /></FeatureGate>} />
+        <Route path="/flows" element={<FeatureGate feature="flows"><FlowsPage /></FeatureGate>} />
+        <Route path="/distributions" element={<FeatureGate feature="distributions"><DistributionsPage /></FeatureGate>} />
+        <Route path="/batch" element={<FeatureGate feature="v2"><BatchPage /></FeatureGate>} />
+        <Route path="/inbox" element={<FeatureGate feature="inbox"><InboxPage /></FeatureGate>} />
+        <Route path="/policies" element={<FeatureGate feature="policies"><PoliciesPage /></FeatureGate>} />
+        <Route path="/execution-logs" element={<FeatureGate feature="policies"><ExecutionLogsPage /></FeatureGate>} />
+        <Route path="/executor" element={<FeatureGate feature="policies"><ExecutorStatusPage /></FeatureGate>} />
         <Route path="/settings" element={<SettingsPage />} />
         <Route path="*" element={<NotFoundPage />} />
       </Route>

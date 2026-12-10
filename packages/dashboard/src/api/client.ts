@@ -31,6 +31,8 @@ import type {
 } from '@canton-streams/sdk/browser';
 import { VestingMode, StreamStatus, AssetType, SettlementMode, getBalances } from '@canton-streams/sdk/browser';
 import { walletClient } from '../store/wallet/index.js';
+import { PROXY_AUTH } from '../store/wallet/config.js';
+import { signalSessionExpired } from '../store/proxySession.js';
 import {
   HOSTED_TID_CREATE_REQUEST,
   HOSTED_TID_POLICY,
@@ -83,7 +85,7 @@ export class CantonStreamsApi {
     const token = this.getToken();
     if (token) {
       h['Authorization'] = `Bearer ${token}`;
-    } else {
+    } else if (PROXY_AUTH === 'legacy') {
       // Hosted-wallet sessions (Loop / PartyLayer) have no JWT. The proxy's dev
       // auth mode conveys the caller identity via X-Canton-Party, which it
       // trusts for read-scoping + role checks. (Proxy routes that the wallet
@@ -110,6 +112,7 @@ export class CantonStreamsApi {
    * mode go through `walletClient.ledgerApi` rather than the proxy.
    */
   private isHostedWalletSession(): boolean {
+    if (PROXY_AUTH === 'wallet-session') return isHostedLedgerAvailable();
     if (this.getToken()) return false;
     if (!isHostedLedgerAvailable()) return false;
     return true;
@@ -267,6 +270,10 @@ export class CantonStreamsApi {
     });
 
     if (!res.ok) {
+      if (res.status === 401 && PROXY_AUTH === 'wallet-session') {
+        signalSessionExpired();
+        throw new Error('Your sign-in has expired. Sign in with your wallet again.');
+      }
       let err: unknown;
       try {
         err = await res.json();

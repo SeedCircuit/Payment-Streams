@@ -137,6 +137,7 @@ export default defineConfig({
           { text: 'Per-Asset Configuration', link: '/integration-guide/per-asset-config' },
           { text: 'CIP-56 V2 Type Reference', link: '/integration-guide/cip-56-v2-types-reference' },
           { text: 'Featured-App Rewards', link: '/integration-guide/featured-app-rewards' },
+          { text: 'Wallet Sign-in', link: '/integration-guide/wallet-sign-in' },
         ],
       },
       {

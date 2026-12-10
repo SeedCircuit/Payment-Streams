@@ -36,6 +36,15 @@ export interface StreamsWalletAccount {
   readonly primary?: boolean;
   readonly partyId: string;
   readonly signingProviderId?: string | null;
+  readonly publicKey?: string | null;
+  readonly disabled?: boolean;
+}
+
+export interface WalletSigningIdentity {
+  readonly partyId: string;
+  readonly publicKey: string;
+  readonly signingProviderId?: string;
+  readonly walletKind: string;
 }
 
 /** Entry shown by hosted-multi-wallet picker UIs. */
@@ -137,6 +146,8 @@ export interface StreamsWalletClient {
   ledgerApi?(params: unknown): Promise<unknown>;
   /** Only call when `capabilities.prepareExecuteAndWait === true`. */
   prepareExecuteAndWait?(params: unknown): Promise<unknown>;
+  signMessage?(message: string): Promise<unknown>;
+  getSigningIdentity?(): Promise<WalletSigningIdentity>;
 
   describeConnectError(err: unknown): Promise<string>;
 
