@@ -4,6 +4,8 @@ All notable changes to Canton Payment Streams are documented here. The format is
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-10
+
 ### Added
 
 - **Generic multi-recipient distribution streams** — operator-hosted, non-custodial schedule records with percentage or fixed-amount destinations; paired payer `SenderSide` and destination `ReceiverSide` allocations through standard wallet flows; atomic operator settlement through `SettlementFactory_SettleBatch`; multi-period runway through `nextIterationFunding`; participant-scoped dashboard views and an integration guide.
