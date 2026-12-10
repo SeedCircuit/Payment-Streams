@@ -49,11 +49,34 @@ type PartyLayerClientLike = {
   // the CommonJS require used inside client.asProvider().
   on: (event: string, handler: (event: unknown) => void) => () => void;
   destroy: () => void;
+  initialize?: () => void;
+  registryClient?: { getRegistry?: () => Promise<RegistryLike> };
 };
 
 type CipProviderLike = {
   request: (payload: { method: string; params?: unknown }) => Promise<unknown>;
 };
+
+type RegistryLike = {
+  wallets: Array<{ id: string; supportedNetworks?: string[] }>;
+};
+
+export function allowLoopOnNetwork(client: PartyLayerClientLike, network: string): void {
+  const registry = client.registryClient;
+  if (!registry?.getRegistry) return;
+  const fetchRegistry = registry.getRegistry.bind(registry);
+  registry.getRegistry = async () => {
+    const reg = await fetchRegistry();
+    return {
+      ...reg,
+      wallets: reg.wallets.map((w) =>
+        w.id === 'loop' && w.supportedNetworks && !w.supportedNetworks.includes(network)
+          ? { ...w, supportedNetworks: [...w.supportedNetworks, network] }
+          : w,
+      ),
+    };
+  };
+}
 
 let clientPromise: Promise<PartyLayerClientLike> | null = null;
 let providerPromise: Promise<CipProviderLike> | null = null;
@@ -105,10 +128,14 @@ async function ensureClient(): Promise<PartyLayerClientLike> {
       const mod = await import('@partylayer/sdk');
       // The default adapter set includes Console, Loop, Cantor8, Nightly,
       // and Send. Bron requires app-specific OAuth configuration.
-      return mod.createPartyLayer({
+      const client = mod.createPartyLayer({
         network: PARTYLAYER_NETWORK as never,
         app: { name: PARTYLAYER_APP_NAME },
+        deferInitialization: true,
       }) as unknown as PartyLayerClientLike;
+      allowLoopOnNetwork(client, PARTYLAYER_NETWORK);
+      client.initialize?.();
+      return client;
     })();
   }
   return clientPromise;
