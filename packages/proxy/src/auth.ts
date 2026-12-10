@@ -31,6 +31,7 @@
  */
 
 import type { Request } from 'express';
+import './webcrypto.js';
 import * as jose from 'jose';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';

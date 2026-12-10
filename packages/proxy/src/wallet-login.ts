@@ -1,5 +1,6 @@
 import { createHash, createPublicKey, randomBytes, randomUUID, verify, type KeyObject } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import './webcrypto.js';
 import * as jose from 'jose';
 
 export class WalletLoginError extends Error {
