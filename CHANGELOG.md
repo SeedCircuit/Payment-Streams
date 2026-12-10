@@ -21,6 +21,7 @@ All notable changes to Canton Payment Streams are documented here. The format is
 ### Fixed
 
 - Participants on Canton 3.7 (Splice 0.10): active-contract queries use `eventFormat`, update history reads `POST /v2/updates`, and settlements submit through `submit-and-wait-for-transaction`, replacing request shapes and endpoints that Canton 3.7 removed.
+- Startup readiness checks read the `packageIds` list from `/v2/packages` and check vetting with `POST /v2/package-vetting/list` for this participant (and `CANTON_SYNCHRONIZER_ID` when set), so an uploaded and vetted package is no longer reported as missing or unvetted.
 - Distribution recipients can authorize in any order: each receiver account's authorization id comes from its position in the distribution, so two recipients approving before either is recorded no longer receive the same id.
 - Distribution settlements carry the usage-attribution keys (`cantonstreams.dev/ref` as `<streamId>:cycle-<n>`, and `cantonstreams.dev/app` when `CANTON_STREAMS_APP_ID` is set), and `scripts/scan-usage-report.mjs` counts each `SettlementFactory_SettleBatch` as one settlement with all of its recipients. Direct streams also fall back to `CANTON_STREAMS_APP_ID` when a stream has no `appId`.
 - Holding reads larger than the participant's HTTP list limit stream over the WebSocket active-contracts endpoint instead of failing (adds the `ws` dependency).

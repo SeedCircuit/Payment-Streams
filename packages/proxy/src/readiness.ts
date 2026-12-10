@@ -23,6 +23,7 @@ export interface ReadinessReport {
 export interface ReadinessConfig {
   readonly jsonApiUrl?: string;
   readonly token?: string;
+  readonly synchronizerId?: string;
   readonly requiredPackageIds: string[];
   readonly requiredPackageNames: string[];
   readonly requirePackageEndpoint: boolean;
@@ -116,6 +117,7 @@ export function createReadinessConfig(
   return {
     jsonApiUrl: String(env['CANTON_JSON_API_URL'] ?? '').trim() || undefined,
     token: String(env['CANTON_JSON_API_TOKEN'] ?? tokenFromFile(env) ?? defaultToken ?? '').trim() || undefined,
+    synchronizerId: String(env['CANTON_SYNCHRONIZER_ID'] ?? '').trim() || undefined,
     requiredPackageIds: configuredPackageIds,
     requiredPackageNames: parseCommaSeparatedList(env['PROXY_STARTUP_REQUIRED_PACKAGE_NAMES']),
     requirePackageEndpoint: parseBoolean(env['PROXY_STARTUP_REQUIRE_PACKAGE_ENDPOINT'], false),
@@ -324,7 +326,7 @@ export async function runStartupReadinessChecks(
       }
     } else {
       try {
-        knownPackages = await listKnownPackages(config.jsonApiUrl, config.token);
+        knownPackages = await listKnownPackages(config.jsonApiUrl, config.token, requiredPackageNames.length > 0);
 
         if (config.requirePackageEndpoint) {
           const packageEndpointResult = buildPackageEndpointCheck(
@@ -445,7 +447,12 @@ async function buildPackageVettingCheck(
   const nonVetted: string[] = [];
   const unknown: string[] = [];
 
+  const topologyVetted = await listTopologyVettedIds(config, uniqueRequiredIds);
   for (const packageId of uniqueRequiredIds) {
+    if (topologyVetted) {
+      (topologyVetted.has(packageId) ? vetted : nonVetted).push(packageId);
+      continue;
+    }
     const statusPayload = await loadPackageStatus(config.jsonApiUrl!, config.token, packageId);
     const vettedState = extractPackageVettedState(statusPayload);
     if (vettedState === true) {
@@ -485,14 +492,16 @@ async function buildPackageVettingCheck(
   });
 }
 
-async function listKnownPackages(baseUrl: string, token?: string): Promise<KnownPackage[]> {
-  const response = await requestJson<{ packages?: unknown[]; result?: { packages?: unknown[] } | unknown[] }>(
+async function listKnownPackages(baseUrl: string, token?: string, resolveNames = true): Promise<KnownPackage[]> {
+  const response = await requestJson<{ packageIds?: unknown[]; packages?: unknown[]; result?: { packages?: unknown[] } | unknown[] }>(
     `${baseUrl.replace(/\/+$/, '')}/v2/packages`,
     token,
     { method: 'GET' },
   );
 
-  const rows = Array.isArray(response?.packages)
+  const rows = Array.isArray(response?.packageIds)
+    ? response.packageIds.map((id) => ({ packageId: id }))
+    : Array.isArray(response?.packages)
     ? response.packages
     : Array.isArray(asRecord(response?.result)['packages'])
       ? (asRecord(response?.result)['packages'] as unknown[])
@@ -531,7 +540,7 @@ async function listKnownPackages(baseUrl: string, token?: string): Promise<Known
     });
   }
 
-  for (const entry of packages.filter((item) => !item.name)) {
+  for (const entry of resolveNames ? packages.filter((item) => !item.name) : []) {
     try {
       const statusPayload = await loadPackageStatus(baseUrl, token, entry.id);
       const resolvedName = extractPackageNameFromStatusPayload(statusPayload);
@@ -544,6 +553,48 @@ async function listKnownPackages(baseUrl: string, token?: string): Promise<Known
   }
 
   return packages;
+}
+
+async function listTopologyVettedIds(config: ReadinessConfig, packageIds: string[]): Promise<Set<string> | null> {
+  const baseUrl = config.jsonApiUrl!.replace(/\/+$/, '');
+  try {
+    const { participantId } = await requestJson<{ participantId?: string }>(
+      `${baseUrl}/v2/parties/participant-id`,
+      config.token,
+      { method: 'GET' },
+    );
+    if (!participantId) return null;
+    const vetted = new Set<string>();
+    let pageToken = '';
+    do {
+      const page = await requestJson<{ vettedPackages?: Array<{ packages?: Array<{ packageId?: string }> }>; nextPageToken?: string }>(
+        `${baseUrl}/v2/package-vetting/list`,
+        config.token,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            packageMetadataFilter: { packageIds },
+            topologyStateFilter: {
+              participantIds: [participantId],
+              synchronizerIds: config.synchronizerId ? [config.synchronizerId] : [],
+            },
+            ...(pageToken ? { pageToken } : {}),
+          }),
+        },
+      );
+      for (const entry of page.vettedPackages ?? []) {
+        for (const pkg of entry.packages ?? []) {
+          if (pkg.packageId) vetted.add(pkg.packageId);
+        }
+      }
+      pageToken = page.nextPageToken ?? '';
+    } while (pageToken);
+    return vetted;
+  } catch (error) {
+    const status = parseEndpointProbeStatus(error);
+    if (status === 404 || status === 405) return null;
+    throw error;
+  }
 }
 
 async function loadPackageStatus(baseUrl: string, token: string | undefined, packageId: string): Promise<unknown> {
