@@ -91,8 +91,11 @@ export function decodeSignature(input: unknown): Buffer[] {
       }
     }
   }
-  if (value && typeof value === 'object' && 'signature' in (value as Record<string, unknown>)) {
-    value = (value as Record<string, unknown>)['signature'];
+  for (let depth = 0; depth < 3 && value && typeof value === 'object'; depth++) {
+    const record = value as Record<string, unknown>;
+    const key = ['signature', 'signed_message', 'signedMessage', 'sig'].find((k) => k in record);
+    if (!key) break;
+    value = record[key];
   }
   if (typeof value !== 'string' || !value.trim()) return [];
   return decodeBytes(value);

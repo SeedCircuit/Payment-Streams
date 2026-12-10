@@ -37,7 +37,10 @@ type PartyLayerClientLike = {
   listWallets: (filter?: unknown) => Promise<WalletInfoLike[]>;
   getAdapter: (walletId: string) => {
     detectInstalled?: () => Promise<{ installed: boolean }>;
-    currentProvider?: { public_key?: string } | null;
+    currentProvider?: {
+      public_key?: string;
+      signMessage?: (message: string) => Promise<unknown>;
+    } | null;
   } | undefined;
   signMessage: (params: { message: string }) => Promise<{ signature: unknown } | unknown>;
   getActiveSession: () => Promise<{
@@ -456,6 +459,9 @@ export const partyLayerWalletClient: StreamsWalletClient = {
 
   async signMessage(message: string) {
     const client = await ensureClient();
+    const session = await client.getActiveSession();
+    const provider = session ? client.getAdapter(session.walletId)?.currentProvider : null;
+    if (provider?.signMessage) return provider.signMessage(message);
     const result = await client.signMessage({ message });
     return result && typeof result === 'object' && 'signature' in result
       ? (result as { signature: unknown }).signature

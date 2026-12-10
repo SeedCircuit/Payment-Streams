@@ -100,6 +100,19 @@ test('Ed25519 wallet with a DER key, DER fingerprint and base64 signature wrappe
   assert.equal(session.party, w.party);
 });
 
+test('accepts a signature nested in a wallet response object', async () => {
+  const { wl } = await login();
+  const w = ed25519Wallet();
+  const c = wl.challenge(w.party);
+  const session = await wl.verify({
+    challengeId: c.challengeId,
+    party: w.party,
+    publicKey: w.publicKeyHex,
+    signature: { signed_message: { signature: w.sign(c.message).toString('hex') }, request_id: 'r1' },
+  });
+  assert.equal(session.party, w.party);
+});
+
 for (const curve of ['prime256v1', 'secp256k1']) {
   test(`ECDSA ${curve} wallet signs in`, async () => {
     const { wl } = await login();

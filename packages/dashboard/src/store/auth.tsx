@@ -145,6 +145,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const walletSessionMode = PROXY_AUTH === 'wallet-session';
   const [proxySession, setProxySession] = useState<ProxySession | null>(null);
   const [isSigningIn, setIsSigningIn] = useState(false);
+  const [signInError, setSignInError] = useState<string | null>(null);
   const autoSignIn = useRef(false);
   const { proxyUrl } = useConnectionStore();
 
@@ -339,6 +340,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     clearSession();
     clearProxySession();
     setProxySession(null);
+    setSignInError(null);
     autoSignIn.current = false;
   }, []);
 
@@ -421,12 +423,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signIn = useCallback(async () => {
     if (!walletSessionMode || isSigningIn) return;
     setIsSigningIn(true);
-    setError(null);
+    setSignInError(null);
     try {
       const session = await signInWithWallet(safeProxyUrl(proxyUrl), walletClient);
       setProxySession(session);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Wallet sign-in failed');
+      console.warn('wallet sign-in failed', err);
+      setSignInError(err instanceof Error ? err.message : 'Wallet sign-in failed');
     } finally {
       setIsSigningIn(false);
     }
@@ -530,7 +533,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       isAuthenticated,
       isConnecting,
       isRestoring,
-      error,
+      error: needsSignIn ? signInError ?? error : error,
       connect,
       disconnect,
       clearCredentials: () => {
@@ -557,6 +560,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       isConnecting,
       isRestoring,
       error,
+      signInError,
       connect,
       disconnect,
       devMode,
