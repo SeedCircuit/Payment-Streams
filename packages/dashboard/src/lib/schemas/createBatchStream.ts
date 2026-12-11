@@ -9,6 +9,7 @@ export interface BatchRecipientDraft {
 }
 
 export interface BatchStreamDraft {
+  readonly name?: string;
   readonly recipients: readonly BatchRecipientDraft[];
   readonly every: string;
   readonly unit: PeriodUnit;
@@ -41,6 +42,7 @@ export type BatchStreamValidation =
   | { readonly ok: false; readonly errors: Readonly<Record<string, string>> };
 
 export const BATCH_LIMITS = {
+  maxNameLength: 80,
   maxRecipients: 25,
   maxPeriods: 52,
   minPeriodSeconds: 300,
@@ -82,6 +84,12 @@ export function validateBatchStream(
 ): BatchStreamValidation {
   const errors: Record<string, string> = {};
   if (!asset) errors['asset'] = 'Choose an asset';
+  const name = (draft.name ?? '').trim().replace(/\s+/g, ' ');
+  if (name.length > BATCH_LIMITS.maxNameLength) {
+    errors['name'] = `Keep the name to ${BATCH_LIMITS.maxNameLength} characters`;
+  } else if (/[<>]/.test(name)) {
+    errors['name'] = 'The name cannot contain < or >';
+  }
   const decimals = Math.min(asset?.decimals ?? 10, 10);
 
   if (draft.recipients.length === 0) errors['recipients'] = 'Add at least one recipient';
@@ -150,6 +158,7 @@ export function validateBatchStream(
       perRecipientTotal: amounts.map((amount) => amount.times(periods)),
     },
     request: {
+      ...(name ? { name } : {}),
       instrumentId: { admin: asset.instrumentAdmin, id: asset.instrumentId },
       periodSeconds,
       startTime: start.toISOString(),

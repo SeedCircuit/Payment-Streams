@@ -752,3 +752,52 @@ export function projectDistributionFor(
     viewerRole: 'recipient',
   };
 }
+
+export const BATCH_NAME_MAX_LENGTH = 80;
+
+export function readBatchName(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') {
+    throw new AuthError(400, 'invalid_batch_stream', 'name must be text');
+  }
+  const name = value.trim().replace(/\s+/g, ' ');
+  if (!name) return undefined;
+  if (name.length > BATCH_NAME_MAX_LENGTH || /[\u0000-\u001f\u007f<>]/.test(name)) {
+    throw new AuthError(
+      400,
+      'invalid_batch_stream',
+      `name must be at most ${BATCH_NAME_MAX_LENGTH} characters without control characters or angle brackets`,
+    );
+  }
+  return name;
+}
+
+export interface SelfServeTerms {
+  readonly instrumentId: { admin: string; id: string };
+  readonly periodSeconds: number;
+  readonly startTime: Date;
+  readonly endTime: Date | undefined;
+  readonly legs: readonly DistributionLeg[];
+}
+
+function sameInstant(left: string | Date | null | undefined, right: Date | undefined): boolean {
+  if (!left || !right) return !left && !right;
+  return new Date(left).getTime() === right.getTime();
+}
+
+export function sameSelfServeTerms(record: DistributionRecordView, terms: SelfServeTerms): boolean {
+  if (record.instrumentId.admin !== terms.instrumentId.admin || record.instrumentId.id !== terms.instrumentId.id) {
+    return false;
+  }
+  if (Number(record.periodSeconds) !== terms.periodSeconds) return false;
+  if (!sameInstant(record.startTime, terms.startTime) || !sameInstant(record.endTime, terms.endTime)) return false;
+  if (record.legs.length !== terms.legs.length) return false;
+  return record.legs.every((leg, index) => {
+    const other = terms.legs[index]!;
+    if (leg.receiver.owner !== other.receiver.owner || (leg.receiver.id ?? '') !== (other.receiver.id ?? '')) {
+      return false;
+    }
+    if (leg.rule.type !== 'fixed' || other.rule.type !== 'fixed') return false;
+    return new Decimal(leg.rule.amountPerPeriod).eq(other.rule.amountPerPeriod);
+  });
+}

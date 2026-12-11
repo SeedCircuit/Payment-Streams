@@ -26,6 +26,8 @@ const ledger = {
   stuck: new Set(),
   fates: new Map(),
   updates: new Map(),
+  onCancel: null,
+  onRecordChoice: null,
   log: [],
   counter: 0,
 };
@@ -101,8 +103,26 @@ function handleSubmit(body) {
     }
     const exercise = command.ExerciseCommand;
     ledger.log.push({ kind: 'exercise', choice: exercise.choice, contractId: exercise.contractId, args: exercise.choiceArgument, commandId: body.commandId });
+    if (exercise.choice === 'CancelDistribution' && ledger.onRecordChoice?.(exercise.contractId)) {
+      ledger.log.pop();
+      return { error: { code: 'LOCAL_VERDICT_INACTIVE_CONTRACTS', cause: 'archived by a concurrent cancel' } };
+    }
+    if (exercise.choice === 'Allocation_Cancel' && ledger.onCancel?.(exercise.contractId)) {
+      ledger.log.pop();
+      return { error: { code: 'CONTRACT_NOT_FOUND', cause: 'consumed by a concurrent settlement' } };
+    }
     if (exercise.choice === 'Allocation_Cancel' && !ledger.stuck.has(exercise.contractId)) {
       ledger.allocations.delete(exercise.contractId);
+    }
+    if (exercise.choice === 'RecordDistributionSettlement') {
+      const previous = ledger.records.get(exercise.contractId);
+      ledger.records.delete(exercise.contractId);
+      ledger.records.set(`${exercise.contractId}-s${ledger.counter}`, {
+        ...previous,
+        settlementCount: String(Number(previous.settlementCount) + 1),
+        currentAllocationCid: exercise.choiceArgument.newAllocationCid ?? null,
+        recipientAuthorizations: exercise.choiceArgument.newRecipientAuthorizations ?? [],
+      });
     }
     if (exercise.choice === 'CancelDistribution') {
       ledger.records.get(exercise.contractId).status = 'DistributionCancelled';
@@ -124,7 +144,10 @@ function handleLedger(req, res, body) {
       contractEntry: { JsActiveContract: { createdEvent } },
     })));
   }
-  if (req.url === '/v2/commands/submit-and-wait') return json(res, 200, handleSubmit(body));
+  if (req.url === '/v2/commands/submit-and-wait') {
+    const result = handleSubmit(body);
+    return result.error ? json(res, 409, result.error) : json(res, 200, result);
+  }
   if (req.url === '/v2/events/events-by-contract-id') {
     const fate = ledger.fates.get(body.contractId);
     if (fate === 'archived') return json(res, 200, { created: {}, archived: { archivedEvent: { offset: 42 } } });
@@ -293,14 +316,17 @@ test('validates self-serve batches', async () => {
 });
 
 let firstStreamId;
+let firstBody;
 
 test('creates a batch with server-computed totals and fixed leg ids', async () => {
+  firstBody = batch({ name: '  December   engineering payroll ' });
   const res = await call('POST', '/api/distributions', {
     party: PAYER,
-    body: batch(),
+    body: firstBody,
     headers: { 'Idempotency-Key': 'payroll-dec-1' },
   });
   assert.equal(res.status, 201, JSON.stringify(res.body));
+  assert.equal(res.body.name, 'December engineering payroll');
   assert.equal(res.body.periods, 2);
   firstStreamId = res.body.streamId;
   const [created] = creates();
@@ -313,13 +339,46 @@ test('creates a batch with server-computed totals and fixed leg ids', async () =
 test('an idempotent retry returns the same batch without creating again', async () => {
   const res = await call('POST', '/api/distributions', {
     party: PAYER,
-    body: batch(),
+    body: firstBody,
     headers: { 'Idempotency-Key': 'payroll-dec-1' },
   });
   assert.equal(res.status, 200);
   assert.equal(res.body.streamId, firstStreamId);
   assert.equal(res.body.existing, true);
+  assert.equal(res.body.name, 'December engineering payroll');
   assert.equal(creates().length, 1);
+});
+
+test('reusing an idempotency key with different terms is a conflict', async () => {
+  const changedAmount = {
+    ...firstBody,
+    legs: [firstBody.legs[0], { ...firstBody.legs[1], rule: { type: 'fixed', amountPerPeriod: '0.6' } }],
+  };
+  const changedRecipients = { ...firstBody, legs: [firstBody.legs[1], firstBody.legs[0]] };
+  const changedSchedule = { ...firstBody, periodSeconds: 300, endTime: new Date(Date.parse(firstBody.startTime) + 4 * 300_000).toISOString() };
+  const renamed = { ...firstBody, name: 'January payroll' };
+  for (const body of [changedAmount, changedRecipients, changedSchedule, renamed]) {
+    const res = await call('POST', '/api/distributions', {
+      party: PAYER,
+      body,
+      headers: { 'Idempotency-Key': 'payroll-dec-1' },
+    });
+    assert.equal(res.status, 409, JSON.stringify(res.body));
+    assert.equal(res.body.reason, 'idempotency_key_reused');
+  }
+  assert.equal(creates().length, 1);
+});
+
+test('names are validated and shown to payer and recipients', async () => {
+  for (const name of ['x'.repeat(81), 'Payroll <script>', 'bell\u0007name', 42]) {
+    const res = await call('POST', '/api/distributions', { party: PAYER, body: batch({ name }) });
+    assert.equal(res.status, 400, JSON.stringify(res.body));
+    assert.equal(res.body.reason, 'invalid_batch_stream');
+  }
+  const forPayer = await call('GET', `/api/distributions?streamId=${firstStreamId}`, { party: PAYER });
+  assert.equal(forPayer.body[0].name, 'December engineering payroll');
+  const forRecipient = await call('GET', `/api/distributions?streamId=${firstStreamId}`, { party: ALICE });
+  assert.equal(forRecipient.body[0].name, 'December engineering payroll');
 });
 
 test('limits unfunded batches per payer', async () => {
@@ -465,4 +524,142 @@ test('reconcile records a settlement that committed but was never recorded', asy
     ['rec-crash-alice-next', 'rec-crash-bob-next'],
   );
   assert.equal(recorded.args.expectedSequence, '1');
+});
+
+function settlementUpdate(streamId, updateId) {
+  return {
+    update: {
+      Transaction: {
+        value: {
+          updateId,
+          effectiveAt: new Date().toISOString(),
+          events: [
+            {
+              ExercisedEvent: {
+                contractId: 'settlement-factory',
+                choice: 'SettlementFactory_SettleBatch',
+                consuming: false,
+                choiceArgument: {
+                  extraArgs: {
+                    meta: {
+                      values: {
+                        'cantonstreams.dev/stream-id': streamId,
+                        'cantonstreams.dev/settlement-sequence': '1',
+                        'cantonstreams.dev/settled-at': new Date(Date.now() - 30_000).toISOString(),
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          ],
+        },
+      },
+    },
+  };
+}
+
+function seedRolled(prefix, streamId) {
+  seedAllocation(`${prefix}-payer-next`, streamId, PAYER, { runway: true, settlementId: `${streamId}:funding:1` });
+  seedAllocation(`${prefix}-alice-next`, streamId, ALICE, { settlementId: `${streamId}:funding:1` });
+  seedAllocation(`${prefix}-bob-next`, streamId, BOB, { settlementId: `${streamId}:funding:1` });
+}
+
+function exercisesSince(mark) {
+  return ledger.log.slice(mark).filter((entry) => entry.kind === 'exercise');
+}
+
+test('cancel records a settlement that committed just before it, then refunds the rest', async () => {
+  seedRecord('rec-race1');
+  ledger.fates.set('rec-race1-payer-alloc', 'archived');
+  ledger.updates.set('42', settlementUpdate('seed-rec-race1', 'settle-race-1'));
+  seedRolled('rec-race1', 'seed-rec-race1');
+  const mark = ledger.log.length;
+  const res = await call('POST', '/api/distributions/rec-race1/cancel', { party: PAYER });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body.recordedSettlements, ['settle-race-1']);
+  const steps = exercisesSince(mark);
+  assert.deepEqual(steps.map((entry) => entry.choice), [
+    'RecordDistributionSettlement',
+    'Allocation_Cancel',
+    'Allocation_Cancel',
+    'Allocation_Cancel',
+    'CancelDistribution',
+  ]);
+  assert.deepEqual(
+    steps.filter((entry) => entry.choice === 'Allocation_Cancel').map((entry) => entry.contractId).sort(),
+    ['rec-race1-alice-next', 'rec-race1-bob-next', 'rec-race1-payer-next'],
+  );
+  const closed = [...ledger.records.values()].find((record) => record.streamId === 'seed-rec-race1');
+  assert.equal(closed.status, 'DistributionCancelled');
+  assert.equal(closed.settlementCount, '1');
+});
+
+test('a settlement committing in the middle of a cancel is recorded before the refund', async () => {
+  seedRecord('rec-race2');
+  seedAllocation('rec-race2-payer-alloc', 'seed-rec-race2', PAYER, { runway: true });
+  seedAllocation('rec-race2-alice-alloc', 'seed-rec-race2', ALICE);
+  seedAllocation('rec-race2-bob-alloc', 'seed-rec-race2', BOB);
+  let settled = false;
+  ledger.onCancel = (cid) => {
+    if (settled || cid !== 'rec-race2-payer-alloc') return false;
+    settled = true;
+    for (const consumed of ['rec-race2-payer-alloc', 'rec-race2-alice-alloc', 'rec-race2-bob-alloc']) {
+      ledger.allocations.delete(consumed);
+    }
+    ledger.fates.set('rec-race2-payer-alloc', 'archived');
+    ledger.updates.set('42', settlementUpdate('seed-rec-race2', 'settle-race-2'));
+    seedRolled('rec-race2', 'seed-rec-race2');
+    return true;
+  };
+  try {
+    const mark = ledger.log.length;
+    const res = await call('POST', '/api/distributions/rec-race2/cancel', { party: PAYER });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.deepEqual(res.body.recordedSettlements, ['settle-race-2']);
+    const steps = exercisesSince(mark);
+    const recordIndex = steps.findIndex((entry) => entry.choice === 'RecordDistributionSettlement');
+    const cancelIndex = steps.findIndex((entry) => entry.choice === 'CancelDistribution');
+    assert.ok(recordIndex >= 0 && cancelIndex > recordIndex);
+    assert.deepEqual(
+      steps.slice(recordIndex).filter((entry) => entry.choice === 'Allocation_Cancel').map((entry) => entry.contractId).sort(),
+      ['rec-race2-alice-next', 'rec-race2-bob-next', 'rec-race2-payer-next'],
+    );
+    assert.ok(![...ledger.allocations.values()].some((allocation) => allocation.contractId.startsWith('rec-race2')));
+    const closed = [...ledger.records.values()].find((record) => record.streamId === 'seed-rec-race2');
+    assert.equal(closed.status, 'DistributionCancelled');
+    assert.equal(closed.settlementCount, '1');
+  } finally {
+    ledger.onCancel = null;
+  }
+});
+
+test('reconcile reports a record closed by a concurrent cancel instead of failing', async () => {
+  seedRecord('rec-dup', { streamId: 'seed-rec-dup' });
+  ledger.fates.set('rec-dup-payer-alloc', 'archived');
+  ledger.updates.set('42', {
+    update: {
+      Transaction: {
+        value: {
+          updateId: 'cancel-update',
+          events: [{ ExercisedEvent: { contractId: 'rec-dup-payer-alloc', choice: 'Allocation_Cancel', consuming: true } }],
+        },
+      },
+    },
+  });
+  ledger.onRecordChoice = (contractId) => {
+    if (contractId !== 'rec-dup') return false;
+    const record = ledger.records.get('rec-dup');
+    ledger.records.delete('rec-dup');
+    ledger.records.set('rec-dup-closed', { ...record, status: 'DistributionCancelled' });
+    return true;
+  };
+  try {
+    const res = await call('POST', '/api/distributions/rec-dup/reconcile', { service: true });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal(res.body.state, 'superseded');
+    assert.equal(res.body.status, 'DistributionCancelled');
+  } finally {
+    ledger.onRecordChoice = null;
+  }
 });

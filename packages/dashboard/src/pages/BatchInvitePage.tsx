@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import Decimal from 'decimal.js';
 import { useNavigate, useParams } from 'react-router';
 import { ShieldCheck, WalletCards } from 'lucide-react';
 import type { DistributionRecord } from '../api/client.js';
@@ -102,7 +103,7 @@ export function BatchInvitePage() {
     <div style={{ paddingTop: 28, maxWidth: 640 }}>
       <PageHeader
         title="Payment invitation"
-        subtitle={`${displayName(record.payerAccount.owner)} wants to pay you on a schedule`}
+        subtitle={`${displayName(record.payerAccount.owner)} wants to pay you on a schedule${record.name ? `: ${record.name}` : ''}`}
       />
       <article className="card" style={{ padding: 22, display: 'grid', gap: 16 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
@@ -113,8 +114,16 @@ export function BatchInvitePage() {
             </div>
             <div style={{ fontSize: 12, color: 'var(--fg-3)', marginTop: 2 }}>
               {cadence(record.periodSeconds).toLowerCase()}
-              {scheduled !== undefined && `, ${scheduled} payments`}
+              {scheduled !== undefined && ` × ${scheduled} payments`}
             </div>
+            {scheduled !== undefined && (
+              <div style={{ fontSize: 13, color: 'var(--fg-2)', marginTop: 6 }}>
+                Total expected:{' '}
+                <span className="mono" style={{ color: 'var(--fg)' }}>
+                  {fmtAmount(new Decimal(record.ownAmountPerPeriod ?? '0').times(scheduled).toFixed())} {unit}
+                </span>
+              </div>
+            )}
           </div>
           <StatusBadge status={statusLabel(effectiveStatus(record))} />
         </div>

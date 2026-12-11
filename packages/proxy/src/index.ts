@@ -165,6 +165,8 @@ import {
   selfServeStreamId,
   validateSelfServeDistribution,
   type DistributionRecordView,
+  readBatchName,
+  sameSelfServeTerms,
 } from './distribution.js';
 import {
   cancelStreamAllocation,
@@ -2257,7 +2259,7 @@ app.get('/api/distributions', async (req, res) => {
     }
     const fullAccess = OPERATOR_READERS.has(auth.party);
     res.json(
-      serializeForJson(records.map((record) => projectDistributionFor(record, auth.party, fullAccess))),
+      serializeForJson(records.map((record) => withBatchName(projectDistributionFor(record, auth.party, fullAccess)))),
     );
   } catch (err) {
     handleError(res, err, 'listDistributions');
@@ -2273,7 +2275,7 @@ app.get('/api/distributions/:contractId', async (req, res) => {
     }
     res.json(
       serializeForJson(
-        projectDistributionFor(record, auth.party, OPERATOR_READERS.has(auth.party)),
+        withBatchName(projectDistributionFor(record, auth.party, OPERATOR_READERS.has(auth.party))),
       ),
     );
   } catch (err) {
@@ -2295,6 +2297,11 @@ function isPendingDistribution(record: DistributionRecordView): boolean {
   return record.status === 'AwaitingFunding' || record.status === 'AwaitingRecipients'
     ? record.settlementCount === 0
     : false;
+}
+
+function withBatchName<T extends { streamId?: unknown }>(view: T): T & { name?: string } {
+  const name = typeof view.streamId === 'string' ? distributionStore.name(view.streamId) : undefined;
+  return name ? { ...view, name } : view;
 }
 
 async function createSelfServeDistribution(
@@ -2340,6 +2347,7 @@ async function createSelfServeDistribution(
       );
     }
   });
+  const name = readBatchName(body['name']);
   const idempotencyKey = readIdempotencyKey(req, body);
   const streamId = idempotencyKey ? selfServeStreamId(caller, idempotencyKey) : crypto.randomUUID();
   if (distributionCreatesInFlight.has(streamId)) {
@@ -2353,7 +2361,22 @@ async function createSelfServeDistribution(
       if (existing.payerAccount.owner !== caller) {
         throw new AuthError(409, 'batch_stream_conflict', 'Idempotency-Key is already in use');
       }
-      res.status(200).json({ streamId, contractId: existing.contractId, existing: true });
+      const storedName = distributionStore.name(streamId);
+      const sameTerms = sameSelfServeTerms(existing, {
+        instrumentId,
+        periodSeconds: Number(body['periodSeconds']),
+        startTime: requireDate(body['startTime'], 'startTime'),
+        endTime: optionalDate(body['endTime'], 'endTime'),
+        legs: plan.legs,
+      });
+      if (!sameTerms || (name !== undefined && storedName !== undefined && name !== storedName)) {
+        throw new AuthError(
+          409,
+          'idempotency_key_reused',
+          'This Idempotency-Key was already used for a batch stream with different terms; use a new key',
+        );
+      }
+      res.status(200).json({ streamId, contractId: existing.contractId, existing: true, ...(storedName ? { name: storedName } : {}) });
       return;
     }
     const pending = records.filter(
@@ -2391,7 +2414,8 @@ async function createSelfServeDistribution(
       observers: [],
     });
     distributionStore.recordCreate(caller, streamId, now);
-    res.status(201).json({ ...result, streamId, periods: plan.periods });
+    if (name) distributionStore.setName(streamId, name);
+    res.status(201).json({ ...result, streamId, periods: plan.periods, ...(name ? { name } : {}) });
   } finally {
     distributionCreatesInFlight.delete(streamId);
   }
@@ -3006,6 +3030,56 @@ async function releaseDistribution(
   return { ...result, released, reason };
 }
 
+async function currentDistribution(streamId: string): Promise<DistributionRecordView> {
+  const records = await listDistributionsViaJson(requireDistributionOperator());
+  const record = records.find((candidate) => candidate.streamId === streamId);
+  if (!record) throw new AuthError(404, 'distribution_not_found', 'Distribution stream not found');
+  return record;
+}
+
+const CANCEL_RETRY_REASONS = new Set(['allocation_release_incomplete', 'reconcile_incomplete']);
+
+async function cancelDistribution(
+  initial: DistributionRecordView,
+  reason: string,
+): Promise<{ updateId: string; released: string[]; reason: string; recordedSettlements: string[] }> {
+  let record = initial;
+  const recordedSettlements: string[] = [];
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    if (attempt > 0) {
+      await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+      record = await currentDistribution(record.streamId);
+    }
+    if (CLOSED_DISTRIBUTION_STATUSES.has(record.status)) {
+      throw new AuthError(409, 'distribution_closed', 'This batch stream is already closed');
+    }
+    try {
+      const reconciled = await reconcileDistribution(record, false);
+      if (reconciled.state === 'released') {
+        return {
+          updateId: String(reconciled['updateId']),
+          released: (reconciled['released'] as string[] | undefined) ?? [],
+          reason: String(reconciled['reason'] ?? reason),
+          recordedSettlements,
+        };
+      }
+      if (reconciled.state === 'recorded') {
+        recordedSettlements.push(String(reconciled['settlementUpdateId']));
+        record = await currentDistribution(record.streamId);
+      }
+      if (CLOSED_DISTRIBUTION_STATUSES.has(record.status)) {
+        throw new AuthError(409, 'distribution_closed', 'This batch stream is already closed');
+      }
+      return { ...(await releaseDistribution(record, reason)), recordedSettlements };
+    } catch (err) {
+      lastError = err;
+      if (err instanceof AuthError && !CANCEL_RETRY_REASONS.has(err.reason)) throw err;
+    }
+  }
+  throw lastError;
+}
+
 app.post('/api/distributions/:contractId/cancel', async (req, res) => {
   try {
     const service = isServiceTokenRequest(req, authConfig);
@@ -3015,120 +3089,132 @@ app.post('/api/distributions/:contractId/cancel', async (req, res) => {
     if (CLOSED_DISTRIBUTION_STATUSES.has(record.status)) {
       throw new AuthError(409, 'distribution_closed', 'This batch stream is already closed');
     }
-    res.json(await releaseDistribution(record, service ? 'operator_cancelled' : 'payer_cancelled'));
+    res.json(await cancelDistribution(record, service ? 'operator_cancelled' : 'payer_cancelled'));
   } catch (err) {
     handleError(res, err, 'cancelDistribution');
   }
 });
 
+async function reconcileDistribution(
+  record: DistributionRecordView,
+  releaseOnRelease = true,
+): Promise<{ state: string } & Record<string, unknown>> {
+  const operator = requireDistributionOperator();
+  const tracked =
+    record.status === 'DistributionActive' ||
+    record.status === 'DistributionPaused' ||
+    record.status === 'AwaitingRecipients';
+  if (!tracked || !record.currentAllocationCid) {
+    return { state: 'idle' };
+  }
+  const fate = await contractFate(operator, record.currentAllocationCid);
+  if (fate.kind === 'unknown') {
+    return { state: 'unknown' };
+  }
+  if (fate.kind === 'live') {
+    const deadline = record.currentSettlementDeadline
+      ? Date.parse(record.currentSettlementDeadline)
+      : Number.NaN;
+    if (Number.isFinite(deadline) && deadline < Date.now()) {
+      return { state: 'released', ...(await releaseDistribution(record, 'deadline_passed')) };
+    }
+    return { state: 'live' };
+  }
+  const consumption = classifyAllocationConsumption(
+    await updateByOffset(operator, fate.offset),
+    record.currentAllocationCid,
+    record.streamId,
+  );
+  if (consumption.kind === 'released') {
+    if (!releaseOnRelease) return { state: 'released_upstream', consumedBy: consumption.choice, consumedIn: consumption.updateId };
+    return {
+      state: 'released',
+      consumedBy: consumption.choice,
+      consumedIn: consumption.updateId,
+      ...(await releaseDistribution(record, 'allocation_released')),
+    };
+  }
+  if (consumption.kind === 'unknown') {
+    throw new AuthError(
+      409,
+      'reconcile_unclassified',
+      `Allocation was consumed by update ${consumption.updateId}, which is not a settlement or release of this batch`,
+    );
+  }
+  const sequence = Number(consumption.meta['cantonstreams.dev/settlement-sequence']);
+  if (sequence !== record.settlementCount + 1) {
+    throw new AuthError(
+      409,
+      'reconcile_mismatch',
+      `Settlement ${consumption.updateId} is sequence ${sequence}, expected ${record.settlementCount + 1}`,
+    );
+  }
+  const settledAtRaw = consumption.meta['cantonstreams.dev/settled-at'] ?? consumption.effectiveAt;
+  if (!settledAtRaw) {
+    throw new AuthError(409, 'reconcile_mismatch', 'Settlement time could not be determined');
+  }
+  const periodAmount = new Decimal(record.grossAmountPerPeriod);
+  const remaining = new Decimal(record.totalFunded)
+    .minus(record.totalGrossSettled)
+    .minus(periodAmount);
+  let newAllocationCid: string | undefined;
+  const newRecipientAuthorizations: Array<DistributionRecordView['recipientAuthorizations'][number]> = [];
+  if (remaining.gt(0)) {
+    const rolled = (await listStreamAllocations(operator, record.streamId)).filter(
+      (allocation) => allocation.settlementId === record.lastFundingId,
+    );
+    newAllocationCid = rolled.find(
+      (allocation) => allocation.authorizer === record.payerAccount.owner && allocation.hasRunway,
+    )?.cid;
+    const used = new Set<string>();
+    for (const authorization of record.recipientAuthorizations) {
+      const next = rolled.find(
+        (allocation) =>
+          allocation.authorizer === authorization.receiver.owner &&
+          !allocation.hasRunway &&
+          !used.has(allocation.cid),
+      );
+      if (!next) break;
+      used.add(next.cid);
+      newRecipientAuthorizations.push({ ...authorization, allocationCid: next.cid });
+    }
+    if (!newAllocationCid || newRecipientAuthorizations.length !== record.recipientAuthorizations.length) {
+      throw new AuthError(
+        409,
+        'reconcile_incomplete',
+        `Settlement ${consumption.updateId} committed but its replacement allocations are not visible yet`,
+      );
+    }
+  }
+  const result = await recordDistributionSettlementViaJson({
+    operator,
+    contractId: record.contractId,
+    grossAmount: periodAmount,
+    grossAmountPerPeriod: record.grossAmountPerPeriod,
+    legs: record.legs,
+    settlementId: consumption.updateId,
+    settledAt: new Date(settledAtRaw),
+    newAllocationCid,
+    newRecipientAuthorizations,
+    expectedSequence: record.settlementCount + 1,
+  });
+  return { state: 'recorded', settlementUpdateId: consumption.updateId, ...result };
+}
+
 app.post('/api/distributions/:contractId/reconcile', async (req, res) => {
   try {
     await authorizeRequest(req, 'finalize', authConfig);
     const record = await getDistributionOrThrow(requireId(req.params['contractId'], 'contractId'));
-    const operator = requireDistributionOperator();
-    const tracked =
-      record.status === 'DistributionActive' ||
-      record.status === 'DistributionPaused' ||
-      record.status === 'AwaitingRecipients';
-    if (!tracked || !record.currentAllocationCid) {
-      res.json({ state: 'idle' });
-      return;
-    }
-    const fate = await contractFate(operator, record.currentAllocationCid);
-    if (fate.kind === 'unknown') {
-      res.json({ state: 'unknown' });
-      return;
-    }
-    if (fate.kind === 'live') {
-      const deadline = record.currentSettlementDeadline
-        ? Date.parse(record.currentSettlementDeadline)
-        : Number.NaN;
-      if (Number.isFinite(deadline) && deadline < Date.now()) {
-        res.json({ state: 'released', ...(await releaseDistribution(record, 'deadline_passed')) });
+    try {
+      res.json(await reconcileDistribution(record));
+    } catch (err) {
+      const current = await currentDistribution(record.streamId).catch(() => undefined);
+      if (current && current.contractId !== record.contractId) {
+        res.json({ state: 'superseded', status: current.status, contractId: current.contractId });
         return;
       }
-      res.json({ state: 'live' });
-      return;
+      throw err;
     }
-    const consumption = classifyAllocationConsumption(
-      await updateByOffset(operator, fate.offset),
-      record.currentAllocationCid,
-      record.streamId,
-    );
-    if (consumption.kind === 'released') {
-      res.json({
-        state: 'released',
-        consumedBy: consumption.choice,
-        consumedIn: consumption.updateId,
-        ...(await releaseDistribution(record, 'allocation_released')),
-      });
-      return;
-    }
-    if (consumption.kind === 'unknown') {
-      throw new AuthError(
-        409,
-        'reconcile_unclassified',
-        `Allocation was consumed by update ${consumption.updateId}, which is not a settlement or release of this batch`,
-      );
-    }
-    const sequence = Number(consumption.meta['cantonstreams.dev/settlement-sequence']);
-    if (sequence !== record.settlementCount + 1) {
-      throw new AuthError(
-        409,
-        'reconcile_mismatch',
-        `Settlement ${consumption.updateId} is sequence ${sequence}, expected ${record.settlementCount + 1}`,
-      );
-    }
-    const settledAtRaw = consumption.meta['cantonstreams.dev/settled-at'] ?? consumption.effectiveAt;
-    if (!settledAtRaw) {
-      throw new AuthError(409, 'reconcile_mismatch', 'Settlement time could not be determined');
-    }
-    const periodAmount = new Decimal(record.grossAmountPerPeriod);
-    const remaining = new Decimal(record.totalFunded)
-      .minus(record.totalGrossSettled)
-      .minus(periodAmount);
-    let newAllocationCid: string | undefined;
-    const newRecipientAuthorizations: Array<DistributionRecordView['recipientAuthorizations'][number]> = [];
-    if (remaining.gt(0)) {
-      const rolled = (await listStreamAllocations(operator, record.streamId)).filter(
-        (allocation) => allocation.settlementId === record.lastFundingId,
-      );
-      newAllocationCid = rolled.find(
-        (allocation) => allocation.authorizer === record.payerAccount.owner && allocation.hasRunway,
-      )?.cid;
-      const used = new Set<string>();
-      for (const authorization of record.recipientAuthorizations) {
-        const next = rolled.find(
-          (allocation) =>
-            allocation.authorizer === authorization.receiver.owner &&
-            !allocation.hasRunway &&
-            !used.has(allocation.cid),
-        );
-        if (!next) break;
-        used.add(next.cid);
-        newRecipientAuthorizations.push({ ...authorization, allocationCid: next.cid });
-      }
-      if (!newAllocationCid || newRecipientAuthorizations.length !== record.recipientAuthorizations.length) {
-        throw new AuthError(
-          409,
-          'reconcile_incomplete',
-          `Settlement ${consumption.updateId} committed but its replacement allocations are not visible yet`,
-        );
-      }
-    }
-    const result = await recordDistributionSettlementViaJson({
-      operator,
-      contractId: record.contractId,
-      grossAmount: periodAmount,
-      grossAmountPerPeriod: record.grossAmountPerPeriod,
-      legs: record.legs,
-      settlementId: consumption.updateId,
-      settledAt: new Date(settledAtRaw),
-      newAllocationCid,
-      newRecipientAuthorizations,
-      expectedSequence: record.settlementCount + 1,
-    });
-    res.json({ state: 'recorded', settlementUpdateId: consumption.updateId, ...result });
   } catch (err) {
     handleError(res, err, 'reconcileDistribution');
   }

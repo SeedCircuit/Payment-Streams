@@ -58,6 +58,7 @@ function formatWhen(value: Date): string {
 }
 
 interface PrefillState {
+  readonly name?: string;
   readonly recipients?: readonly BatchRecipientDraft[];
   readonly assetKey?: string;
   readonly every?: string;
@@ -72,6 +73,7 @@ export function CreateBatchStreamPage() {
   const assets = useAssets();
   const create = useCreateDistribution();
 
+  const [name, setName] = useState(prefill.name ?? '');
   const [assetKey, setAssetKey] = useState(prefill.assetKey ?? '');
   const [recipients, setRecipients] = useState<BatchRecipientDraft[]>(
     prefill.recipients?.length ? [...prefill.recipients] : [{ party: '', amount: '' }],
@@ -79,7 +81,7 @@ export function CreateBatchStreamPage() {
   const [every, setEvery] = useState(prefill.every ?? '1');
   const [unit, setUnit] = useState<PeriodUnit>(prefill.unit ?? 'weeks');
   const [start, setStart] = useState(defaultStart);
-  const [periods, setPeriods] = useState(prefill.periods ?? '4');
+  const [periods, setPeriods] = useState(prefill.periods ?? '6');
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [submitted, setSubmitted] = useState(false);
@@ -92,12 +94,12 @@ export function CreateBatchStreamPage() {
   const validation = useMemo(
     () =>
       validateBatchStream(
-        { recipients, every, unit, start, periods },
+        { name, recipients, every, unit, start, periods },
         party ?? '',
         asset,
         new Date(),
       ),
-    [recipients, every, unit, start, periods, party, asset],
+    [name, recipients, every, unit, start, periods, party, asset],
   );
   const errors = validation.ok ? {} : validation.errors;
   const showError = (key: string) => (submitted ? errors[key] : undefined);
@@ -150,6 +152,17 @@ export function CreateBatchStreamPage() {
         <div style={{ display: 'grid', gap: 18, flex: '1 1 480px', minWidth: 0 }}>
           <section className="card" style={{ padding: 20, display: 'grid', gap: 14 }}>
             <div style={eyebrowStyle}>Payer and asset</div>
+            <label style={labelStyle}>
+              Batch name
+              <input
+                style={inputStyle}
+                value={name}
+                maxLength={BATCH_LIMITS.maxNameLength}
+                placeholder="December engineering payroll"
+                onChange={(event) => setName(event.target.value)}
+              />
+              {showError('name') && <FieldError text={showError('name')!} />}
+            </label>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12 }}>
               <label style={labelStyle}>
                 Paid from
@@ -306,6 +319,10 @@ export function CreateBatchStreamPage() {
               <SummaryRow label="Payments" value={String(validation.summary.periods)} />
               <SummaryRow label="First payment" value={formatWhen(validation.summary.firstPaymentAt)} />
               <SummaryRow label="Last payment" value={formatWhen(validation.summary.lastPaymentAt)} />
+              <SummaryRow
+                label="Runs for"
+                value={formatSpan(validation.summary.periodSeconds * validation.summary.periods)}
+              />
               <div style={{ borderTop: '1px solid var(--line)', paddingTop: 12, display: 'grid', gap: 6 }}>
                 {recipients.map((recipient, index) => (
                   <SummaryRow
@@ -337,6 +354,14 @@ export function CreateBatchStreamPage() {
       </form>
     </div>
   );
+}
+
+export function formatSpan(seconds: number): string {
+  const days = seconds / 86_400;
+  if (days >= 1) return `${Number.isInteger(days) ? days : days.toFixed(1)} days`;
+  const hours = seconds / 3_600;
+  if (hours >= 1) return `${Number.isInteger(hours) ? hours : hours.toFixed(1)} hours`;
+  return `${Math.round(seconds / 60)} minutes`;
 }
 
 function SummaryRow({ label, value }: { readonly label: string; readonly value: string }) {

@@ -1499,6 +1499,7 @@ export interface DistributionRecord {
   readonly viewerRole?: 'payer' | 'recipient' | 'operator';
   readonly ownAmountPerPeriod?: string;
   readonly ownSettledTotal?: string;
+  readonly name?: string;
 }
 
 export interface CreateBatchStreamParams {
@@ -1511,6 +1512,7 @@ export interface CreateBatchStreamParams {
     readonly rule: { readonly type: 'fixed'; readonly amountPerPeriod: string };
   }>;
   readonly idempotencyKey: string;
+  readonly name?: string;
 }
 
 export interface CreateBatchStreamResult {

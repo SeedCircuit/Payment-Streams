@@ -3,19 +3,21 @@ import { dirname } from 'node:path';
 
 interface StoreShape {
   activatedAt: Record<string, string>;
+  names: Record<string, string>;
   creates: Array<{ payer: string; at: number; streamId: string }>;
 }
 
 const CREATE_HISTORY_MS = 24 * 60 * 60 * 1000;
 
 export class DistributionStore {
-  private state: StoreShape = { activatedAt: {}, creates: [] };
+  private state: StoreShape = { activatedAt: {}, names: {}, creates: [] };
 
   constructor(private readonly file: string | undefined) {
     if (file && existsSync(file)) {
       const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<StoreShape>;
       this.state = {
         activatedAt: parsed.activatedAt ?? {},
+        names: parsed.names ?? {},
         creates: Array.isArray(parsed.creates) ? parsed.creates : [],
       };
     }
@@ -28,6 +30,16 @@ export class DistributionStore {
   markActivated(streamId: string, at: Date): void {
     if (this.state.activatedAt[streamId]) return;
     this.state.activatedAt[streamId] = at.toISOString();
+    this.persist();
+  }
+
+  name(streamId: string): string | undefined {
+    return this.state.names[streamId];
+  }
+
+  setName(streamId: string, name: string): void {
+    if (this.state.names[streamId] === name) return;
+    this.state.names[streamId] = name;
     this.persist();
   }
 

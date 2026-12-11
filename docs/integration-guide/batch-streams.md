@@ -46,7 +46,14 @@ A signed-in payer can create a batch stream for itself. The proxy:
 
 Send an `Idempotency-Key` header (or `idempotencyKey` in the body). The stream
 id is derived from the payer and the key, so a retry returns the existing batch
-(`200`, `existing: true`) instead of creating another.
+(`200`, `existing: true`) instead of creating another. Reusing a key with a
+different asset, schedule, recipient list (including its order), amount or name
+answers `409 idempotency_key_reused`.
+
+An optional `name` (at most 80 characters, no control characters or `<` `>`)
+labels the batch for the payer and its recipients, for example
+"December engineering payroll". The proxy keeps it in its state file, not on
+the ledger.
 
 Limits answer `429` with a `reason`:
 
@@ -66,6 +73,18 @@ only to the payer and to operator readers. A recipient sees the schedule,
 status and payer, its own legs, its own amount per period
 (`ownAmountPerPeriod`), its own settled total (`ownSettledTotal`) and its own
 authorization. Other recipients, totals and allocation ids are removed.
+
+The recipient's authorization request carries only that recipient's own leg,
+and the contracts disclosed to its wallet are the asset's shared rules, so the
+wallet preview shows nothing about other recipients.
+
+The settlement itself is less private for some assets. Canton Coin is a public
+asset: its settlement factory makes every sender and receiver of a batch an
+observer of the whole `SettleBatch`, so each recipient's participant sees every
+leg and amount of that settlement, and public Scan shows the parties, amounts
+and metadata of every Canton Coin transfer. Do not use Canton Coin for payroll
+that must stay confidential between recipients. Assets whose registry uses the
+default settlement observers keep each recipient to its own leg on the ledger.
 
 ## Cancelling and recovering funds
 
@@ -96,6 +115,14 @@ payer's behalf:
 ```bash
 node scripts/distribution-operator.mjs cancel <streamId>
 ```
+
+A cancel can race the operator's settlement of a period that has fallen due.
+Before releasing anything the proxy reconciles: if a settlement for the next
+period has committed, it is recorded first (`recordedSettlements` in the
+response) and only the rolled-over allocations are released. If an allocation
+is consumed while the cancel is running, the proxy reconciles and retries. The
+payment is therefore either made and counted, with the rest refunded, or not
+made at all.
 
 ## Reconciling after a crash
 
@@ -141,6 +168,63 @@ the leg's `transferLegId` together with the stream id.
 `scripts/scan-usage-report.mjs` reports distribution records, recipient
 relationships (distinct `<streamId>/<legId>`), settlements and the activation
 and settlement time ranges per app.
+
+## Monitoring
+
+Run the reference operator as a service that restarts on failure. With
+`HEARTBEAT_FILE` set it writes, after each pass, the time, the number of
+batches watched and any problem (a failed reconcile, or a settlement refused
+for a reason other than "not due yet").
+
+`scripts/distribution-health.mjs` reads that heartbeat and the operator's
+distributions and exits non-zero with one line per alert:
+
+| Alert | Meaning |
+| ----- | ------- |
+| `operator_heartbeat` | No pass for `HEARTBEAT_MAX_AGE_SECONDS` (default 180) |
+| `operator_problem` | The last pass reported a problem for a batch |
+| `settlement_overdue` | A funded period is unpaid `OVERDUE_GRACE_SECONDS` (default 900) after it fell due |
+| `funding_exhausted` | A period fell due but nothing is reserved |
+| `recipients_pending` | Recipients have not authorized and the reservation ends within `DEADLINE_WARNING_SECONDS` |
+| `paused` | A batch is paused |
+| `traffic` | Validator traffic is below `TRAFFIC_MIN_BYTES` (read from `TRAFFIC_STATUS_URL`) |
+
+Set `ALERT_WEBHOOK_URL` to post a JSON `{ "text": … }` message when the set of
+alerts changes, again every `ALERT_REPEAT_SECONDS` (default 3600) while it
+persists, and once when everything is healthy again. Run it from a timer every
+few minutes.
+
+An unavailable operator delays payments; it does not lose or repeat them.
+Periods that fell due while it was down are settled in order when it returns,
+as long as the reservation has not ended, and a settlement that committed
+before a crash is recorded by reconcile rather than submitted again.
+
+## Usage report
+
+`scripts/scan-usage-report.mjs` reads public Scan and counts each recipient
+relationship (`<streamId>/<legId>`) separately. A relationship qualifies for a
+30-day adoption window when:
+
+- it has at least two settlements;
+- the time from activation to its last settlement is at least `QUALIFY_DAYS`
+  (default 30), so four weekly payments (28 days) are not enough;
+- no gap between payments is longer than `MAX_GAP_FACTOR` (default 1.5) times
+  its period.
+
+Activation counts from no earlier than one period before the first payment, so
+an early authorization neither stretches nor breaks the active period.
+
+With `WINDOW_START` and `WINDOW_END`, a relationship must be active from the
+start of the window to its end instead. Settlement times are ledger record
+times. Exclusions are checked per leg: a relationship is dropped when its payer
+or receiver is in `EXCLUDE_PARTIES` or it pays itself, and the other legs of the
+batch still count. The report's `milestone` block gives verified apps against
+`TARGET_APPS`, qualifying relationships against `TARGET_STREAMS`, observation
+days and settlement success.
+
+For a batch that should count, use a weekly period with five or six payments
+(35 to 42 days), fund the whole runway up front, and start counting once it is
+funded and every recipient has authorized.
 
 ## Configuration
 

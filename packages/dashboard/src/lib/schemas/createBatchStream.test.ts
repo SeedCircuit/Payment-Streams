@@ -22,6 +22,17 @@ function draft(overrides: Partial<BatchStreamDraft> = {}): BatchStreamDraft {
 }
 
 describe('validateBatchStream', () => {
+  it('normalizes the batch name and rejects unsafe or long names', () => {
+    const named = validateBatchStream(draft({ name: '  December   payroll ' }), PAYER, CC, NOW);
+    expect(named.ok && named.request.name).toBe('December payroll');
+    const unnamed = validateBatchStream(draft({ name: '   ' }), PAYER, CC, NOW);
+    expect(unnamed.ok && 'name' in unnamed.request).toBe(false);
+    for (const name of ['x'.repeat(81), 'Payroll <b>']) {
+      const result = validateBatchStream(draft({ name }), PAYER, CC, NOW);
+      expect(result.ok ? undefined : result.errors['name']).toBeTruthy();
+    }
+  });
+
   it('computes per-period and locked totals', () => {
     const result = validateBatchStream(draft(), PAYER, CC, NOW);
     expect(result.ok).toBe(true);

@@ -2,7 +2,7 @@ import { useEffect, useState, type CSSProperties, type FormEvent } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 import Decimal from 'decimal.js';
 import { Check, Copy, Layers, Plus, RotateCcw, WalletCards, XCircle } from 'lucide-react';
-import type { DistributionAccount, DistributionRecord } from '../api/client.js';
+import type { DistributionAccount, DistributionRecord, SupportedAsset } from '../api/client.js';
 import {
   useAuthorizeDistributionReceipt,
   useCancelDistribution,
@@ -10,6 +10,8 @@ import {
   useFundDistribution,
 } from '../hooks/useDistributions.js';
 import { useAssets } from '../hooks/useAssets.js';
+import { useCantonCoinBalance } from '../hooks/useCantonCoinBalance.js';
+import { useAssetBalance } from '../hooks/useAssetBalance.js';
 import { useAuth } from '../store/auth.js';
 import { displayName, fmtAmount, instrumentLabel } from '../lib/format.js';
 import { ErrorState, Modal, PageHeader, Skeleton } from '../components/common/index.js';
@@ -105,6 +107,71 @@ export function effectiveStatus(record: DistributionRecord): DistributionRecord[
     return 'DistributionCompleted';
   }
   return record.status;
+}
+
+export function nextPayment(record: DistributionRecord): { at: Date; sequence: number } | undefined {
+  const scheduled = scheduledPeriods(record);
+  const sequence = record.settlementCount + 1;
+  if (scheduled !== undefined && sequence > scheduled) return undefined;
+  if (new Decimal(record.totalFunded ?? 0).lte(record.totalGrossSettled ?? 0)) return undefined;
+  return { at: new Date(Date.parse(record.startTime) + sequence * record.periodSeconds * 1000), sequence };
+}
+
+function FundingBalance({
+  party,
+  record,
+  asset,
+  reserving,
+}: {
+  readonly party: string | undefined;
+  readonly record: DistributionRecord;
+  readonly asset: SupportedAsset | undefined;
+  readonly reserving: Decimal;
+}) {
+  const isCc = record.instrumentId.id === 'Amulet';
+  const cc = useCantonCoinBalance();
+  const other = useAssetBalance(
+    party,
+    isCc
+      ? undefined
+      : {
+          id: record.instrumentId.id,
+          admin: record.instrumentId.admin,
+          ...(asset?.holdingTemplateId ? { holdingTemplateId: asset.holdingTemplateId } : {}),
+        },
+  );
+  const balance = isCc ? cc : other;
+  const unit = instrumentLabel(record.instrumentId.id);
+  const available = balance.display === null ? null : new Decimal(balance.display);
+  const remaining = available?.minus(reserving);
+  const row = (label: string, value: string, color = 'var(--fg-2)') => (
+    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 16, marginBottom: 7, color }}>
+      <span>{label}</span>
+      <span className="mono">{value}</span>
+    </div>
+  );
+  return (
+    <div style={{ marginBottom: 12, paddingBottom: 10, borderBottom: '1px solid var(--line)' }}>
+      {row(
+        'Available in your wallet',
+        available ? `${trim(available)} ${unit}` : balance.isLoading ? 'Checking…' : 'Not available',
+      )}
+      {row('Reserved for these payments', `${trim(reserving)} ${unit}`, 'var(--fg)')}
+      {row('Transaction fees', 'Shown by your wallet')}
+      {remaining &&
+        row(
+          'Left after reserving',
+          `${trim(remaining)} ${unit}`,
+          remaining.isNegative() ? 'var(--danger)' : 'var(--fg-2)',
+        )}
+      {remaining?.isNegative() && (
+        <p style={{ margin: '4px 0 0', color: 'var(--danger)', fontSize: 11.5 }}>
+          Your wallet does not hold enough {unit} for this many payments. Fund fewer payments now and
+          the rest later.
+        </p>
+      )}
+    </div>
+  );
 }
 
 function fundedPeriods(record: DistributionRecord): number {
@@ -258,6 +325,7 @@ export function DistributionsPage() {
     );
     navigate('/distributions/new', {
       state: {
+        ...(record.name ? { name: record.name } : {}),
         recipients: record.legs
           .map((leg, index) => ({ leg, index }))
           .filter(({ leg }) => isAuthorized(record, leg.receiver))
@@ -337,12 +405,13 @@ export function DistributionsPage() {
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 16, flexWrap: 'wrap' }}>
                 <div>
                   <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--fg)' }}>
-                    {isPayer ? 'Batch stream' : `From ${displayName(record.payerAccount.owner)}`}
+                    {record.name ?? (isPayer ? 'Batch stream' : `From ${displayName(record.payerAccount.owner)}`)}
                     <span className="mono" style={{ marginLeft: 8, fontSize: 11.5, fontWeight: 400, color: 'var(--fg-4)' }}>
                       {record.streamId.slice(0, 8)}
                     </span>
                   </div>
                   <div style={{ marginTop: 5, fontSize: 11.5, color: 'var(--fg-4)' }}>
+                    {record.name && !isPayer && `From ${displayName(record.payerAccount.owner)} · `}
                     {cadence(record.periodSeconds)} · {unit}
                     {scheduled !== undefined && ` · ${scheduled} payments`} · starts {formatWhen(record.startTime)}
                   </div>
@@ -500,13 +569,14 @@ export function DistributionsPage() {
           </label>
           {selected?.grossAmountPerPeriod && periods && Number(periods) > 0 && (
             <div style={{ marginTop: 14, padding: 12, borderRadius: 10, background: 'var(--card-2)', fontSize: 12, color: 'var(--fg-3)' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 16, marginBottom: 9, color: 'var(--fg-2)' }}>
-                <span>Reserved in your wallet</span>
-                <span className="mono">
-                  {trim(new Decimal(selected.grossAmountPerPeriod).times(Number(periods)))}{' '}
-                  {instrumentLabel(selected.instrumentId.id)}
-                </span>
-              </div>
+              <FundingBalance
+                party={party ?? undefined}
+                record={selected}
+                asset={assets.data?.find(
+                  (a) => a.instrumentAdmin === selected.instrumentId.admin && a.instrumentId === selected.instrumentId.id,
+                )}
+                reserving={new Decimal(selected.grossAmountPerPeriod).times(Number(periods))}
+              />
               <div style={{ ...eyebrowStyle, marginBottom: 9 }}>Paid each period</div>
               {selected.legs.map((leg, index) => (
                 <div key={leg.legId} style={{ display: 'flex', justifyContent: 'space-between', gap: 16, marginTop: index ? 7 : 0 }}>
@@ -518,7 +588,8 @@ export function DistributionsPage() {
               ))}
               <p style={{ margin: '10px 0 0', fontSize: 11.5, lineHeight: 1.5 }}>
                 The funds stay in your wallet, locked for these payments. Anything unpaid when the
-                reservation ends, or when you cancel, is released back to you.
+                reservation ends, or when you cancel, is released back to you. Network or wallet
+                transaction fees may also apply; your wallet shows them before you approve.
               </p>
             </div>
           )}
@@ -560,23 +631,40 @@ function PayerBody({
   const estimate = perPeriod.times(elapsedPeriods(record, now));
   const paid = new Decimal(record.totalGrossSettled ?? 0);
   const funded = record.status !== 'AwaitingFunding' || reserved.gt(0);
+  const active = !closed && record.status === 'DistributionActive';
+  const next = nextPayment(record);
   return (
     <>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10, margin: '18px 0' }}>
-        <Metric label="Per period" value={`${trim(perPeriod)} ${unit}`} />
-        <Metric label="Reserved now" value={`${trim(reserved)} ${unit}`} />
+        {active && next ? (
+          <>
+            <Metric label="Next payment" value={formatWhen(next.at)} emphasis mono={false} />
+            <Metric label="Next amount" value={`${trim(perPeriod)} ${unit}`} emphasis />
+            <Metric label="Total paid" value={`${trim(paid)} ${unit}`} />
+            <Metric label="Remaining reserved" value={`${trim(reserved)} ${unit}`} />
+          </>
+        ) : (
+          <>
+            <Metric label="Per period" value={`${trim(perPeriod)} ${unit}`} />
+            <Metric label={closed ? 'Total paid' : 'Reserved now'} value={`${trim(closed ? paid : reserved)} ${unit}`} />
+          </>
+        )}
         <Metric
           label="Payments made"
           value={`${record.settlementCount}${scheduled !== undefined ? ` of ${scheduled}` : ''}`}
         />
-        <Metric label="Recipients authorized" value={`${authorizedCount} of ${record.legs.length}`} />
+        {!closed && !active && (
+          <Metric label="Recipients authorized" value={`${authorizedCount} of ${record.legs.length}`} />
+        )}
       </div>
 
       {!closed && funded && (
         <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap', fontSize: 11.5, color: 'var(--fg-3)', marginBottom: 14 }}>
-          <span>
-            Paid out: <span className="mono" style={{ color: 'var(--fg)' }}>{trim(paid)} {unit}</span>
-          </span>
+          {!active && (
+            <span>
+              Paid out: <span className="mono" style={{ color: 'var(--fg)' }}>{trim(paid)} {unit}</span>
+            </span>
+          )}
           <span title="Periods that have ended since the start, times the amount per period. Payments go out one period at a time once every recipient has authorized.">
             Due so far (estimate): <span className="mono" style={{ color: 'var(--fg)' }}>{trim(estimate)} {unit}</span>
           </span>
@@ -594,7 +682,9 @@ function PayerBody({
           {record.legs.map((leg, index) => {
             const authorized = isAuthorized(record, leg.receiver);
             const state = closed
-              ? null
+              ? effectiveStatus(record) === 'DistributionCompleted'
+                ? 'Finished'
+                : null
               : record.status === 'AwaitingFunding' && !authorized
                 ? 'Invite after funding'
                 : authorized
@@ -627,9 +717,9 @@ function PayerBody({
                       fontSize: 11,
                       padding: '2px 8px',
                       borderRadius: 999,
-                      color: authorized ? 'var(--success, var(--accent))' : 'var(--fg-3)',
-                      background: authorized ? 'var(--accent-soft)' : 'transparent',
-                      border: authorized ? 'none' : '1px solid var(--line-2)',
+                      color: authorized || state === 'Finished' ? 'var(--success, var(--accent))' : 'var(--fg-3)',
+                      background: authorized || state === 'Finished' ? 'var(--accent-soft)' : 'transparent',
+                      border: authorized || state === 'Finished' ? 'none' : '1px solid var(--line-2)',
                     }}
                   >
                     {state}
@@ -684,11 +774,38 @@ function RecipientBody({ record, unit }: { readonly record: DistributionRecord; 
   );
 }
 
-function Metric({ label, value }: { readonly label: string; readonly value: string }) {
+function Metric({
+  label,
+  value,
+  emphasis = false,
+  mono = true,
+}: {
+  readonly label: string;
+  readonly value: string;
+  readonly emphasis?: boolean;
+  readonly mono?: boolean;
+}) {
   return (
-    <div style={{ padding: 11, borderRadius: 10, background: 'var(--card-2)' }}>
-      <div style={{ fontSize: 10.5, color: 'var(--fg-4)', marginBottom: 4 }}>{label}</div>
-      <div className="mono" style={{ fontSize: 13, color: 'var(--fg)', fontVariantNumeric: 'tabular-nums' }}>
+    <div
+      style={{
+        padding: 11,
+        borderRadius: 10,
+        background: emphasis ? 'var(--accent-soft)' : 'var(--card-2)',
+      }}
+    >
+      <div style={{ fontSize: 10.5, color: emphasis ? 'var(--fg-2)' : 'var(--fg-3)', marginBottom: 4 }}>{label}</div>
+      <div
+        className={mono ? 'mono' : undefined}
+        style={{
+          fontSize: emphasis ? 14.5 : 13,
+          fontWeight: emphasis ? 600 : undefined,
+          color: 'var(--fg)',
+          fontVariantNumeric: 'tabular-nums',
+          whiteSpace: 'nowrap',
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+        }}
+      >
         {value}
       </div>
     </div>

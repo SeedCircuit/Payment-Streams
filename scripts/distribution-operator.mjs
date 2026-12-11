@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 
 const env = (key, fallback = '') => String(process.env[key] ?? fallback).trim();
 const PROXY = env('PROXY_URL', 'http://127.0.0.1:4000').replace(/\/+$/, '');
@@ -12,6 +12,7 @@ const OPERATOR = env('OPERATOR_PARTY');
 const SERVICE_TOKEN = env('PROXY_SERVICE_TOKEN');
 const OPERATOR_TOKEN = env('OPERATOR_TOKEN');
 const PARTY_TOKEN = env('PARTY_TOKEN');
+const HEARTBEAT_FILE = env('HEARTBEAT_FILE');
 const ALLOCATION = '#splice-api-token-allocation-v2:Splice.Api.Token.AllocationV2:Allocation';
 const SCALE = 10n ** 10n;
 
@@ -374,20 +375,36 @@ async function reconcile(rec) {
   return res.json.state;
 }
 
+const QUIET_SETTLE_REASONS = new Set([undefined, 'settled', 'distribution_not_due']);
+
+function writeHeartbeat(beat) {
+  if (!HEARTBEAT_FILE) return;
+  const tmp = `${HEARTBEAT_FILE}.tmp`;
+  writeFileSync(tmp, JSON.stringify(beat));
+  renameSync(tmp, HEARTBEAT_FILE);
+}
+
 async function tick(only) {
   const all = (await records()).filter((rec) => rec.operator === OPERATOR && (!only || rec.streamId === only));
   const live = all.length ? await allocations() : [];
+  const problems = [];
   for (const rec of all) {
     try {
       const state = await reconcile(rec);
+      if (state === 'blocked' || state === 'unknown') problems.push({ streamId: rec.streamId, problem: `reconcile_${state}` });
       if (state !== 'idle' && state !== 'live') continue;
       if (rec.status === 'AwaitingFunding') await recordFundingSeen(rec, live);
       else if (rec.status === 'AwaitingRecipients') await recordAuthorizations(rec, live);
-      else if (rec.status === 'DistributionActive') await settleIfDue(rec);
+      else if (rec.status === 'DistributionActive') {
+        const reason = await settleIfDue(rec);
+        if (!QUIET_SETTLE_REASONS.has(reason)) problems.push({ streamId: rec.streamId, problem: `settle_${reason}` });
+      }
     } catch (err) {
+      problems.push({ streamId: rec.streamId, problem: err.message.slice(0, 200) });
       log(`${rec.streamId}: ${err.message}`);
     }
   }
+  writeHeartbeat({ at: new Date().toISOString(), operator: OPERATOR, watched: all.length, problems });
 }
 
 async function cancel(streamId) {
@@ -406,6 +423,7 @@ async function run(flags) {
       await tick(flags.stream);
     } catch (err) {
       log(`tick failed: ${err.message}`);
+      writeHeartbeat({ at: new Date().toISOString(), operator: OPERATOR, failed: err.message.slice(0, 200), problems: [] });
     }
     await sleep(interval);
   }
