@@ -99,6 +99,14 @@ export function scheduledPeriods(record: DistributionRecord): number | undefined
   );
 }
 
+export function effectiveStatus(record: DistributionRecord): DistributionRecord['status'] {
+  const scheduled = scheduledPeriods(record);
+  if (record.status === 'AwaitingFunding' && scheduled !== undefined && record.settlementCount >= scheduled) {
+    return 'DistributionCompleted';
+  }
+  return record.status;
+}
+
 function fundedPeriods(record: DistributionRecord): number {
   if (!record.grossAmountPerPeriod || !record.totalFunded) return 0;
   return new Decimal(record.totalFunded).div(record.grossAmountPerPeriod).ceil().toNumber();
@@ -177,7 +185,7 @@ export function DistributionsPage() {
     if (!focusStream || params.get('fund') !== '1' || !party) return;
     const record = records.find((candidate) => candidate.streamId === focusStream);
     if (!record) return;
-    if (record.payerAccount.owner === party && record.status === 'AwaitingFunding') {
+    if (record.payerAccount.owner === party && effectiveStatus(record) === 'AwaitingFunding') {
       openFunding(record);
     }
     const next = new URLSearchParams(params);
@@ -310,8 +318,8 @@ export function DistributionsPage() {
       <div style={{ display: 'grid', gap: 14 }}>
         {records.map((record) => {
           const isPayer = record.payerAccount.owner === party && record.viewerRole !== 'recipient';
-          const closed =
-            record.status === 'DistributionCompleted' || record.status === 'DistributionCancelled';
+          const status = effectiveStatus(record);
+          const closed = status === 'DistributionCompleted' || status === 'DistributionCancelled';
           const unit = instrumentLabel(record.instrumentId.id);
           const scheduled = scheduledPeriods(record);
           const focused = record.streamId === focusStream;
@@ -339,7 +347,7 @@ export function DistributionsPage() {
                     {scheduled !== undefined && ` · ${scheduled} payments`} · starts {formatWhen(record.startTime)}
                   </div>
                 </div>
-                <StatusBadge status={statusLabel(record.status)} />
+                <StatusBadge status={statusLabel(status)} />
               </div>
 
               {isPayer ? (
@@ -659,7 +667,7 @@ function RecipientBody({ record, unit }: { readonly record: DistributionRecord; 
         <Metric label="Paid to you" value={`${fmtAmount(record.ownSettledTotal ?? '0')} ${unit}`} />
         <Metric label="Your authorization" value={ownAuthorized ? 'Authorized' : 'Not yet'} />
       </div>
-      {record.status === 'AwaitingFunding' && (
+      {effectiveStatus(record) === 'AwaitingFunding' && (
         <p style={{ margin: '10px 0 0', fontSize: 12, color: 'var(--fg-3)' }}>
           Waiting for the payer to reserve the funds. You can authorize receipt after that.
         </p>

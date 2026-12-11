@@ -10,7 +10,7 @@ import { useAuth } from '../store/auth.js';
 import { displayName, fmtAmount, instrumentLabel } from '../lib/format.js';
 import { ErrorState, PageHeader, Skeleton } from '../components/common/index.js';
 import { StatusBadge } from '../components/primitives/StatusBadge.js';
-import { cadence, scheduledPeriods, statusLabel } from './DistributionsPage.js';
+import { cadence, effectiveStatus, scheduledPeriods, statusLabel } from './DistributionsPage.js';
 
 function formatWhen(value: string): string {
   return new Date(value).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
@@ -116,7 +116,7 @@ export function BatchInvitePage() {
               {scheduled !== undefined && `, ${scheduled} payments`}
             </div>
           </div>
-          <StatusBadge status={statusLabel(record.status)} />
+          <StatusBadge status={statusLabel(effectiveStatus(record))} />
         </div>
 
         <dl style={{ margin: 0, display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '8px 18px', fontSize: 12.5 }}>
@@ -165,12 +165,12 @@ export function BatchInvitePage() {
           </div>
         </div>
 
-        {record.status === 'AwaitingFunding' && (
+        {effectiveStatus(record) === 'AwaitingFunding' && (
           <p style={{ margin: 0, fontSize: 12.5, color: 'var(--fg-3)' }}>
             The payer has not reserved the funds yet. Keep this link and come back after they do.
           </p>
         )}
-        {!canAuthorize && record.status !== 'AwaitingFunding' && pending.length === 0 && (
+        {!canAuthorize && effectiveStatus(record) !== 'AwaitingFunding' && pending.length === 0 && (
           <p style={{ margin: 0, fontSize: 12.5, color: 'var(--accent)' }}>You have authorized receipt.</p>
         )}
         {message && <p style={{ margin: 0, fontSize: 12.5, color: 'var(--accent)' }}>{message}</p>}

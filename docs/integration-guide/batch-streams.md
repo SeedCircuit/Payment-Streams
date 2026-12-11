@@ -21,7 +21,7 @@ reservation, and nothing else.
 | Authorize | Recipient | The recipient's wallet creates a receiver-side allocation. This moves no tokens. |
 | Activate | Operator | Once every recipient has authorized, the batch becomes active. |
 | Settle | Operator | Each due period is paid atomically to all recipients with `SettlementFactory_SettleBatch`. |
-| Close | Operator | After the last period, the record completes. |
+| Close | — | After the last funded period is paid the record returns to awaiting funding with every scheduled period paid; the dashboard shows it as completed. |
 
 Payments are stepped: each recipient receives its full amount at the end of
 each period. The dashboard's running "due so far" figure is an estimate.
