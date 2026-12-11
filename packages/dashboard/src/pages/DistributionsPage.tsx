@@ -665,7 +665,15 @@ function RecipientBody({ record, unit }: { readonly record: DistributionRecord; 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10, margin: '18px 0 6px' }}>
         <Metric label="You receive per period" value={`${fmtAmount(record.ownAmountPerPeriod ?? '0')} ${unit}`} />
         <Metric label="Paid to you" value={`${fmtAmount(record.ownSettledTotal ?? '0')} ${unit}`} />
-        <Metric label="Your authorization" value={ownAuthorized ? 'Authorized' : 'Not yet'} />
+        <Metric label="Your authorization" value={
+            ownAuthorized
+              ? 'Authorized'
+              : effectiveStatus(record) === 'DistributionCompleted'
+                ? 'Finished'
+                : effectiveStatus(record) === 'DistributionCancelled'
+                  ? 'Cancelled'
+                  : 'Not yet'
+          } />
       </div>
       {effectiveStatus(record) === 'AwaitingFunding' && (
         <p style={{ margin: '10px 0 0', fontSize: 12, color: 'var(--fg-3)' }}>
