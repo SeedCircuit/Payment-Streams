@@ -30,9 +30,9 @@
  *       symbol: string,
  *       org_name: string,
  *       is_cc: boolean,
- *       decimals: number,                        // formatting; values are integer minor units
- *       total_unlocked_coin: string,             // integer string in minor units
- *       total_locked_coin: string,               // integer string in minor units
+ *       decimals: number,                        // precision of the instrument
+ *       total_unlocked_coin: string,             // decimal string in whole tokens
+ *       total_locked_coin: string,               // decimal string in whole tokens
  *       total_utxos: number,
  *       merge_hint_balance: string,
  *       image: string                            // logo path under /api/v1/assets/...
@@ -164,6 +164,17 @@ function readLoopToken(): string | null {
   return token;
 }
 
+export function loopAmountToMinor(amount: string | undefined, decimals: number): string {
+  const value = (amount ?? '').trim();
+  if (!value) return '0';
+  const neg = value.startsWith('-');
+  const [whole = '0', frac = ''] = (neg ? value.slice(1) : value).split('.');
+  if (!/^\d*$/.test(whole) || !/^\d*$/.test(frac)) return '0';
+  const places = Math.max(0, decimals);
+  const minor = BigInt((whole || '0') + frac.padEnd(places, '0').slice(0, places)).toString();
+  return neg && minor !== '0' ? `-${minor}` : minor;
+}
+
 export function resetLoopToken(): void {
   loopAuthToken = null;
 }
@@ -232,15 +243,16 @@ export async function getLoopHoldings(): Promise<readonly LoopHolding[]> {
       const admin = h.instrument_id?.admin;
       const id = h.instrument_id?.id;
       if (!admin || !id) return null;
+      const decimals = typeof h.decimals === 'number' ? h.decimals : 0;
       return {
         instrumentAdmin: admin,
         instrumentId: id,
         symbol: h.symbol ?? id,
         issuerName: h.org_name ?? id,
         isCantonCoin: Boolean(h.is_cc),
-        decimals: typeof h.decimals === 'number' ? h.decimals : 0,
-        unlockedBalance: h.total_unlocked_coin ?? '0',
-        lockedBalance: h.total_locked_coin ?? '0',
+        decimals,
+        unlockedBalance: loopAmountToMinor(h.total_unlocked_coin, decimals),
+        lockedBalance: loopAmountToMinor(h.total_locked_coin, decimals),
         utxoCount: typeof h.total_utxos === 'number' ? h.total_utxos : 0,
         imagePath: h.image,
       };
