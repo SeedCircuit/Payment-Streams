@@ -124,6 +124,28 @@ is consumed while the cancel is running, the proxy reconciles and retries. The
 payment is therefore either made and counted, with the rest refunded, or not
 made at all.
 
+## Recording a settlement
+
+The proxy records a payment only from the committed ledger transaction.
+`POST /api/distributions/:id/record-settlement` takes the settlement's update
+id (`settlementId`); any other figures the caller sends are only cross-checked.
+Before updating the record, the proxy reads the transaction and checks that:
+
+- it is a `SettlementFactory_SettleBatch` for this batch, for the next period
+  (`settlement-sequence` is the recorded count plus one);
+- it used exactly the batch's current payer allocation and each recipient's
+  allocation, and consumed all of them;
+- every transfer leg pays the configured recipient the configured amount of the
+  batch's asset from the payer, and the legs add up to one period;
+- every allocation reports a settled result, and for Canton Coin each recipient
+  received a new holding of exactly its amount;
+- the replacement allocations it records were created by that transaction (or
+  none, when the funding is used up).
+
+The payment time recorded is the transaction's ledger time. A mismatch answers
+`409 settlement_unverified` (or `settlement_mismatch` when the caller's figures
+differ) and nothing is recorded. Crash recovery uses the same check.
+
 ## Reconciling after a crash
 
 If the operator submits a settlement and stops before recording it, the record
@@ -191,40 +213,75 @@ distributions and exits non-zero with one line per alert:
 
 Set `ALERT_WEBHOOK_URL` to post a JSON `{ "text": … }` message when the set of
 alerts changes, again every `ALERT_REPEAT_SECONDS` (default 3600) while it
-persists, and once when everything is healthy again. Run it from a timer every
-few minutes.
+persists, and once when everything is healthy again. A notification counts as
+sent only when the webhook answers with a success status; otherwise the check
+exits with status 3 and sends it again on the next run. Run it from a timer
+every few minutes.
 
 An unavailable operator delays payments; it does not lose or repeat them.
 Periods that fell due while it was down are settled in order when it returns,
 as long as the reservation has not ended, and a settlement that committed
 before a crash is recorded by reconcile rather than submitted again.
 
+## Single instance
+
+Create limits are checked and counted one request at a time, and the proxy
+locks its distribution state file (`<state file>.lock`) at startup. A second
+proxy pointed at the same state file refuses to start. Run one proxy per
+deployment; a lock left by a process that has exited is taken over.
+
 ## Usage report
 
+`scripts/distribution-lifecycle-export.mjs` reads the operator's own ledger
+history of every batch (creation, funding, authorizations, activation, each
+recorded settlement, pause, resume, cancel and completion, with ledger times)
+and writes it as JSON for the report:
+
+```bash
+OPERATOR_PARTY=<operator party> LEDGER_URL=<json api> OUT=lifecycle.json \
+  node scripts/distribution-lifecycle-export.mjs
+```
+
+It exits non-zero and marks the file incomplete if the history could not be
+read to the ledger end.
+
+
 `scripts/scan-usage-report.mjs` reads public Scan and counts each recipient
-relationship (`<streamId>/<legId>`) separately. A relationship qualifies for a
-30-day adoption window when:
+relationship (`<streamId>/<legId>`) separately. For the adoption milestone it
+needs the exported lifecycle (`LIFECYCLE_FILE`) and an observation window
+(`WINDOW_START`, and `WINDOW_END`, which defaults to `QUALIFY_DAYS` = 30 days
+later). The schedule comes from the lifecycle, not from the payments seen.
 
-- it has at least two settlements;
-- the time from activation to its last settlement is at least `QUALIFY_DAYS`
-  (default 30), so four weekly payments (28 days) are not enough;
-- no gap between payments is longer than `MAX_GAP_FACTOR` (default 1.5) times
-  its period.
+Each relationship is checked twice:
 
-Activation counts from no earlier than one period before the first payment, so
-an early authorization neither stretches nor breaks the active period.
+| Check | Passes when |
+| ----- | ----------- |
+| Active throughout the window | One active period (from activation or resume until a pause, cancel, completion or the funding running out) covers the whole window, with no tolerance at either end |
+| Scheduled settlements succeeded | Every period that fell due in the window was settled for its sequence within `SETTLE_GRACE_SECONDS` (default one day), and each settlement is corroborated on Scan by the same update id with this leg |
 
-With `WINDOW_START` and `WINDOW_END`, a relationship must be active from the
-start of the window to its end instead. Settlement times are ledger record
-times. Exclusions are checked per leg: a relationship is dropped when its payer
-or receiver is in `EXCLUDE_PARTIES` or it pays itself, and the other legs of the
-batch still count. The report's `milestone` block gives verified apps against
-`TARGET_APPS`, qualifying relationships against `TARGET_STREAMS`, observation
-days and settlement success.
+A relationship qualifies when both pass. Only relationships whose payer is
+registered under an app with `"featuredApp": true` in the `INTEGRATORS` file
+count toward `TARGET_STREAMS` (50) and `TARGET_APPS` (5); all other qualifying
+usage is reported as `ecosystemAdoption`.
+
+Only completed payments count: batch settlements, completed direct transfers
+and accepted transfer instructions. Allocations, recipient authorizations,
+pending transfer instructions and cancellations are listed by kind but never
+counted as payments. Exclusions are checked per leg: a relationship is dropped
+when its payer or receiver is in `EXCLUDE_PARTIES` or it pays itself.
+
+The report states whether its collection is complete: the Scan pages must cover
+the window (plus the grace period) across synchronizer migrations without
+hitting `MAX_PAGES`, and the lifecycle export must be complete to the same
+point. Evidence is filtered to the window and de-duplicated by update id; two
+different updates claiming the same period of a batch are listed as conflicts.
+`milestone.status` is `passed`, `not_met`, `incomplete` or `unverified`, and is
+never `passed` for an incomplete collection. Without a lifecycle file the
+Scan-only figures are reported separately and marked unverified.
 
 For a batch that should count, use a weekly period with five or six payments
-(35 to 42 days), fund the whole runway up front, and start counting once it is
-funded and every recipient has authorized.
+(35 to 42 days), fund the whole runway up front, and start the window once it
+is funded and every recipient has authorized.
 
 ## Configuration
 

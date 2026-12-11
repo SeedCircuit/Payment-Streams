@@ -42,6 +42,7 @@
  *   EXCLUDE_PARTIES=affiliates.json       JSON array of party ids (grantee/affiliates)
  *   META_KEY / APP_META_KEY / INTEGRATOR_META_KEY / REF_PATTERN overrides
  *   QUALIFY_DAYS=30 MAX_GAP_FACTOR=1.5 WINDOW_START WINDOW_END TARGET_APPS=5 TARGET_STREAMS=50
+ *   LIFECYCLE_FILE=lifecycle.json SETTLE_GRACE_SECONDS=86400 MIGRATION_ID MAX_PAGES=2000
  */
 
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
@@ -58,8 +59,10 @@ const AGREEMENT_META_KEY = env('AGREEMENT_META_KEY', 'cantonstreams.dev/agreemen
 const REF_PATTERN = new RegExp(env('REF_PATTERN', ':cycle-\\d+$'));
 const MAX_PAGES = Number(env('MAX_PAGES', '2000'));
 const STATE_FILE = env('STATE_FILE');
+const LIFECYCLE_FILE = env('LIFECYCLE_FILE');
 const QUALIFY_DAYS = Number(env('QUALIFY_DAYS', '30'));
 const MAX_GAP_FACTOR = Number(env('MAX_GAP_FACTOR', '1.5'));
+const SETTLE_GRACE_SECONDS = Number(env('SETTLE_GRACE_SECONDS', '86400'));
 const WINDOW_START = env('WINDOW_START');
 const WINDOW_END = env('WINDOW_END');
 const TARGET_APPS = Number(env('TARGET_APPS', '5'));
@@ -78,6 +81,27 @@ const CC_PRICE_USD = env('CC_PRICE_USD') ? Number(env('CC_PRICE_USD')) : undefin
 
 const DAY_MS = 86_400_000;
 const EXCLUSION_REASONS = ['affiliate_payer', 'affiliate_receiver', 'self_payment'];
+const STREAM_ID_KEY = 'cantonstreams.dev/stream-id';
+const SEQUENCE_KEY = 'cantonstreams.dev/settlement-sequence';
+const PERIOD_KEY = 'cantonstreams.dev/period';
+const RECIPIENT_AUTHORIZATION_KEY = 'cantonstreams.dev/recipient-authorization-id';
+
+export const EVENT_KINDS = Object.freeze({
+  allocation_created: false,
+  recipient_authorization: false,
+  pending_transfer_instruction: false,
+  allocation_cancelled: false,
+  allocation_withdrawn: false,
+  transfer_failed: false,
+  transfer_result_unknown: false,
+  unclassified: false,
+  settle_batch: true,
+  direct_transfer_completed: true,
+  transfer_instruction_accepted: true,
+});
+export const countsAsPayment = (kind) => EVENT_KINDS[kind] === true;
+const LINKABLE_KINDS = new Set(['allocation_created', 'recipient_authorization', 'pending_transfer_instruction']);
+const ALLOCATION_KINDS = new Set(['allocation_created', 'recipient_authorization']);
 
 const toMs = (value) => {
   if (value === undefined || value === null || value === '') return undefined;
@@ -93,12 +117,22 @@ const median = (xs) => {
   const m = s.length >> 1;
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 };
+const finite = (xs) => xs.filter(Number.isFinite);
+const maxOf = (...xs) => (finite(xs).length ? Math.max(...finite(xs)) : undefined);
+const minOf = (...xs) => (finite(xs).length ? Math.min(...finite(xs)) : undefined);
+const intOf = (v) => {
+  if (v === undefined || v === null || v === '') return undefined;
+  const n = Number(v);
+  return Number.isInteger(n) ? n : undefined;
+};
 const streamOf = (ref) => String(ref ?? '').replace(/:cycle-\d+$/, '');
 const cycleOf = (ref) => {
   const m = /:cycle-(\d+)$/.exec(String(ref ?? ''));
   return m ? Number(m[1]) : undefined;
 };
 const legIdOf = (v) => (v && typeof v === 'object' ? v.text ?? v.id : v);
+const sequenceOf = (e) => intOf(e.sequence) ?? intOf(e.period) ?? cycleOf(e.ref);
+const paymentStreamOf = (e) => e.streamId ?? (e.ref ? streamOf(e.ref) : undefined);
 
 export function registryFrom(integrators) {
   const partyToApp = new Map();
@@ -106,6 +140,14 @@ export function registryFrom(integrators) {
     for (const p of info.parties ?? []) partyToApp.set(p, appId);
   }
   return partyToApp;
+}
+
+export function featuredAppsFrom(integrators) {
+  return new Set(
+    Object.entries(integrators?.apps ?? {})
+      .filter(([, info]) => info?.featuredApp === true)
+      .map(([appId]) => appId),
+  );
 }
 
 /**
@@ -128,30 +170,39 @@ export function attribute(found, registry) {
   return { app: (found.sender ?? 'unknown').split('::')[0], source: 'namespace', tagApp, tagMismatch: false };
 }
 
-/**
- * Pull the Streams attribution from an event. Two publicly visible
- * shapes carry the stamps:
- *   - allocation-lane: AmuletAllocation CREATE (settlement/leg meta)
- *   - transfer-lane:   TransferFactory_Transfer EXERCISE (transfer.meta)
- */
 const partyOf = (p) => (p && typeof p === 'object' ? p.owner : p);
+const sideOf = (s) => (s && typeof s === 'object' ? s.tag : s);
+const metaValues = (...metas) => Object.assign({}, ...metas.map((m) => m?.values ?? {}));
+const tagMeta = (values) => ({
+  appMeta: values[APP_META_KEY], agreement: values[AGREEMENT_META_KEY], integratorMeta: values[INTEGRATOR_META_KEY],
+});
+const outputOf = (ev) => {
+  const out = ev.exercise_result?.output;
+  return out && typeof out === 'object' ? { tag: String(out.tag ?? ''), value: out.value ?? {} } : { tag: '', value: {} };
+};
+const classified = (kind, fields) => ({ kind, countsAsPayment: countsAsPayment(kind), ...fields });
+const LINKED_FIELDS = ['ref', 'appMeta', 'agreement', 'integratorMeta', 'sender', 'receiver', 'amount', 'streamId'];
+const linked = (kind, source, ev) => classified(kind, {
+  ...Object.fromEntries(LINKED_FIELDS.filter((k) => source[k] !== undefined).map((k) => [k, source[k]])),
+  contractId: ev.contract_id,
+  linkedUpdateId: source.updateId,
+});
 
-export function attributionOf(ev) {
+export function attributionOf(ev, known = new Map()) {
   const arg = ev.choice_argument ?? ev.exercise_argument ?? {};
   if (ev.choice === 'SettlementFactory_SettleBatch') {
     const values = arg.extraArgs?.meta?.values ?? {};
     const legs = arg.transferLegs ?? [];
-    if (!values[META_KEY] || !legs.length) return undefined;
+    const streamId = values[STREAM_ID_KEY];
+    if ((!values[META_KEY] && !streamId) || !legs.length) return undefined;
     const receivers = [...new Set(legs.map((l) => partyOf(l.receiver)).filter(Boolean))];
-    const streamId = values['cantonstreams.dev/stream-id'];
     const metaLegIds = String(values['cantonstreams.dev/legs'] ?? '').split(',').map((s) => s.trim()).filter(Boolean);
     const legDetails = legs.map((l, i) => ({
       legId: legIdOf(l.transferLegId) ?? metaLegIds[i] ?? String(i + 1),
       sender: partyOf(l.sender), receiver: partyOf(l.receiver), amount: Number(l.amount ?? 0),
     }));
-    return {
-      ref: values[META_KEY], appMeta: values[APP_META_KEY], agreement: values[AGREEMENT_META_KEY],
-      integratorMeta: values[INTEGRATOR_META_KEY],
+    return classified('settle_batch', {
+      ref: values[META_KEY], ...tagMeta(values),
       sender: partyOf(legs[0].sender), receiver: receivers[0], receivers,
       amount: legs.reduce((sum, l) => sum + Number(l.amount ?? 0), 0),
       ...(streamId
@@ -159,41 +210,85 @@ export function attributionOf(ev) {
             streamId,
             legs: legDetails,
             relationships: legDetails.map((l) => `${streamId}/${l.legId}`),
-            period: values['cantonstreams.dev/period'] ?? values['cantonstreams.dev/settlement-sequence'],
+            sequence: intOf(values[SEQUENCE_KEY]) ?? intOf(values[PERIOD_KEY]),
             activatedAt: values['cantonstreams.dev/activated-at'],
             settledAt: values['cantonstreams.dev/settled-at'],
           }
         : {}),
-    };
+    });
+  }
+  if (ev.choice === 'AllocationFactory_Allocate') {
+    const alloc = arg.allocation ?? {};
+    const values = metaValues(arg.settlement?.meta, alloc.meta, arg.extraArgs?.meta);
+    const streamId = values[STREAM_ID_KEY];
+    if (!streamId && !values[META_KEY]) return undefined;
+    const sides = alloc.transferLegSides ?? [];
+    const receiverSide = values[RECIPIENT_AUTHORIZATION_KEY] !== undefined
+      || (sides.length > 0 && sides.every((s) => sideOf(s.side) === 'ReceiverSide'));
+    const authorizer = partyOf(alloc.authorizer);
+    const other = partyOf(sides[0]?.otherside);
+    return classified(receiverSide ? 'recipient_authorization' : 'allocation_created', {
+      ref: values[META_KEY], ...tagMeta(values), streamId,
+      sender: receiverSide ? other : authorizer,
+      receiver: receiverSide ? authorizer : other,
+      amount: sides.reduce((sum, s) => sum + Number(s.amount ?? 0), 0),
+      contractId: outputOf(ev).value.allocationCid,
+    });
   }
   const spec = ev.create_arguments?.allocation;
   if (spec) {
-    const metaValues = {
-      ...(spec.settlement?.meta?.values ?? {}),
-      ...(spec.transferLeg?.meta?.values ?? {}),
-    };
+    const values = metaValues(spec.settlement?.meta, spec.transferLeg?.meta);
     const refId = spec.settlement?.settlementRef?.id ?? '';
-    const ref = metaValues[META_KEY] ?? (REF_PATTERN.test(refId) ? refId : undefined);
+    const ref = values[META_KEY] ?? (REF_PATTERN.test(refId) ? refId : undefined);
     if (ref) {
       const leg = spec.transferLeg ?? {};
-      return {
-        ref, appMeta: metaValues[APP_META_KEY], agreement: metaValues[AGREEMENT_META_KEY],
-        integratorMeta: metaValues[INTEGRATOR_META_KEY],
+      return classified('allocation_created', {
+        ref, ...tagMeta(values),
         sender: partyOf(leg.sender), receiver: partyOf(leg.receiver), amount: Number(leg.amount ?? 0),
-      };
+        contractId: ev.contract_id,
+      });
     }
   }
   const xfer = arg.transfer;
-  if (xfer?.meta?.values?.[META_KEY]) {
-    return {
-      ref: xfer.meta.values[META_KEY],
-      appMeta: xfer.meta.values[APP_META_KEY],
-      agreement: xfer.meta.values[AGREEMENT_META_KEY],
-      integratorMeta: xfer.meta.values[INTEGRATOR_META_KEY],
+  if (ev.choice === 'TransferFactory_Transfer' && xfer?.meta?.values?.[META_KEY]) {
+    const values = xfer.meta.values;
+    const out = outputOf(ev);
+    const kind = /_Completed$/.test(out.tag) ? 'direct_transfer_completed'
+      : /_Pending$/.test(out.tag) ? 'pending_transfer_instruction'
+        : /_Failed$/.test(out.tag) ? 'transfer_failed'
+          : 'transfer_result_unknown';
+    return classified(kind, {
+      ref: values[META_KEY], ...tagMeta(values),
       sender: partyOf(xfer.sender), receiver: partyOf(xfer.receiver), amount: Number(xfer.amount ?? 0),
-    };
+      ...(kind === 'pending_transfer_instruction' ? { contractId: out.value.transferInstructionCid } : {}),
+    });
+  }
+  const source = ev.contract_id ? known.get(ev.contract_id) : undefined;
+  if (source) {
+    if (ev.choice === 'TransferInstruction_Accept' && source.kind === 'pending_transfer_instruction') {
+      return linked('transfer_instruction_accepted', source, ev);
+    }
+    if (ALLOCATION_KINDS.has(source.kind) && ev.choice === 'Allocation_Cancel') return linked('allocation_cancelled', source, ev);
+    if (ALLOCATION_KINDS.has(source.kind) && ev.choice === 'Allocation_Withdraw') return linked('allocation_withdrawn', source, ev);
   }
   return undefined;
+}
+
+export function evidenceFromTransaction(tx, known = new Map()) {
+  const out = [];
+  let paid = false;
+  for (const [eventId, ev] of Object.entries(tx.events_by_id ?? {})) {
+    const found = attributionOf(ev, known);
+    if (!found) continue;
+    if (found.countsAsPayment) {
+      if (paid) continue;
+      paid = true;
+    }
+    const rec = { ...found, recordTime: tx.record_time, updateId: tx.update_id, migrationId: tx.migration_id, eventId };
+    if (rec.contractId && LINKABLE_KINDS.has(rec.kind)) known.set(rec.contractId, rec);
+    out.push(rec);
+  }
+  return out;
 }
 
 export function legsOf(e) {
@@ -248,18 +343,211 @@ export function evaluateEvidence(evidence, { excludeParties = new Set(), registr
 
 export const keptLegs = (e) => (e.legs ?? legsOf(e)).filter((l) => !l.excludedReasons?.length);
 
-export function resolveWindow({ windowStart, windowEnd, qualifyDays = 30, asOf } = {}) {
-  if (!windowStart && !windowEnd) return null;
-  const startMs = windowStart ? toMs(windowStart) : toMs(windowEnd) - qualifyDays * DAY_MS;
+const classifyLegacy = (e) => {
+  const kind = e.kind ?? (e.streamId ? 'settle_batch' : 'unclassified');
+  return { ...e, kind, countsAsPayment: countsAsPayment(kind) };
+};
+const evidenceKey = (e) => (e.countsAsPayment
+  ? `payment|${e.updateId}`
+  : `${e.kind}|${e.updateId}|${e.eventId ?? e.contractId ?? ''}`);
+
+export function normalizeEvidence(evidence, { fromMs, toMs: toBound } = {}) {
+  const stats = { input: evidence.length, outOfRange: 0, duplicates: 0, conflicting: 0 };
+  const inRange = [];
+  for (const raw of evidence) {
+    const e = classifyLegacy(raw);
+    const t = toMs(e.recordTime);
+    if (!Number.isFinite(t) || (Number.isFinite(fromMs) && t < fromMs) || (Number.isFinite(toBound) && t > toBound)) {
+      stats.outOfRange += 1;
+      continue;
+    }
+    inRange.push({ e, t });
+  }
+  inRange.sort((a, b) => a.t - b.t);
+  const seen = new Set();
+  const claims = new Map();
+  const conflicts = new Map();
+  const kept = [];
+  for (const { e } of inRange) {
+    const key = evidenceKey(e);
+    if (seen.has(key)) {
+      stats.duplicates += 1;
+      continue;
+    }
+    seen.add(key);
+    if (e.countsAsPayment) {
+      const streamId = paymentStreamOf(e);
+      const sequence = sequenceOf(e);
+      if (streamId && sequence !== undefined) {
+        const claimKey = `${streamId}#${sequence}`;
+        const first = claims.get(claimKey);
+        if (first) {
+          stats.conflicting += 1;
+          const c = conflicts.get(claimKey) ?? {
+            source: 'scan', streamId, sequence,
+            counted: { updateId: first.updateId, recordTime: first.recordTime }, ignored: [],
+          };
+          c.ignored.push({ updateId: e.updateId, recordTime: e.recordTime });
+          conflicts.set(claimKey, c);
+          continue;
+        }
+        claims.set(claimKey, e);
+      }
+    }
+    kept.push(e);
+  }
+  return { evidence: kept, conflicts: [...conflicts.values()], stats };
+}
+
+export function resolveWindow({ windowStart, windowEnd, qualifyDays = 30 } = {}) {
+  if (!windowStart) return null;
+  const startMs = toMs(windowStart);
   const endMs = windowEnd ? toMs(windowEnd) : startMs + qualifyDays * DAY_MS;
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
     throw new Error(`invalid observation window: WINDOW_START=${windowStart} WINDOW_END=${windowEnd}`);
   }
-  const asOfMs = toMs(asOf) ?? Date.now();
-  return { start: iso(startMs), end: iso(endMs), startMs, endMs, effectiveEndMs: Math.min(endMs, asOfMs) };
+  if (endMs - startMs < qualifyDays * DAY_MS) {
+    throw new Error(`observation window is shorter than QUALIFY_DAYS=${qualifyDays}`);
+  }
+  return { start: iso(startMs), end: iso(endMs), startMs, endMs };
 }
 
-function lifecycleOf(g, ctx) {
+export function parseLifecycle(doc) {
+  if (!doc || doc.version !== 1) throw new Error('LIFECYCLE_FILE: expected version 1');
+  if (!Array.isArray(doc.streams)) throw new Error('LIFECYCLE_FILE: streams must be an array');
+  if (!Number.isFinite(toMs(doc.coverage?.toRecordTime))) {
+    throw new Error('LIFECYCLE_FILE: coverage.toRecordTime must be a timestamp');
+  }
+  for (const s of doc.streams) {
+    if (!s?.streamId || !s.payer || !Array.isArray(s.legs)) {
+      throw new Error(`LIFECYCLE_FILE: stream ${s?.streamId ?? '?'} needs streamId, payer and legs`);
+    }
+    if (s.endTime !== null && s.endTime !== undefined && !Number.isFinite(toMs(s.endTime))) {
+      throw new Error(`LIFECYCLE_FILE: stream ${s.streamId} has an invalid endTime`);
+    }
+    for (const ev of s.events ?? []) {
+      if (!Number.isFinite(toMs(ev.at))) throw new Error(`LIFECYCLE_FILE: stream ${s.streamId} has an event without a valid "at"`);
+    }
+  }
+  return doc;
+}
+
+const CLOSING_EVENTS = new Set(['paused', 'cancelled', 'completed']);
+
+export function activeIntervals(events = []) {
+  const intervals = [];
+  let open;
+  for (const ev of events) {
+    const t = toMs(ev.at);
+    if (ev.type === 'activated' || ev.type === 'resumed') {
+      if (!open) open = { startMs: t, endMs: null, closedBy: null };
+    } else if (open && (CLOSING_EVENTS.has(ev.type) || (ev.type === 'settled' && ev.exhausted === true))) {
+      open.endMs = t;
+      open.closedBy = ev.type === 'settled' ? 'funding_exhausted' : ev.type;
+      intervals.push(open);
+      open = undefined;
+    }
+  }
+  if (open) intervals.push(open);
+  return intervals;
+}
+
+const CLOSE_REASONS = { paused: 'paused_in_window', funding_exhausted: 'funding_exhausted_in_window' };
+
+export function evaluateActiveThroughout(intervals, window, coverageToMs) {
+  if (!(coverageToMs >= window.startMs)) return { status: 'pending', reasons: ['window_not_elapsed'], interval: null };
+  const containing = intervals.filter((i) => i.startMs <= window.startMs).pop();
+  if (!containing || (containing.endMs !== null && containing.endMs < window.startMs)) {
+    const next = intervals.find((i) => i.startMs > window.startMs && i.startMs <= window.endMs);
+    return {
+      status: 'fail', reasons: ['not_active_at_window_start'], interval: null,
+      ...(next ? { activatedInWindowAt: iso(next.startMs) } : {}),
+    };
+  }
+  const interval = { activatedAt: iso(containing.startMs), closedAt: iso(containing.endMs), closedBy: containing.closedBy };
+  if (containing.endMs !== null && containing.endMs < window.endMs) {
+    return { status: 'fail', reasons: [CLOSE_REASONS[containing.closedBy] ?? `closed_in_window:${containing.closedBy}`], interval };
+  }
+  if (containing.endMs === null && coverageToMs < window.endMs) {
+    return { status: 'pending', reasons: ['window_not_elapsed'], interval };
+  }
+  return { status: 'pass', reasons: [], interval };
+}
+
+export function dueInstants(stream, window) {
+  const startMs = toMs(stream.startTime);
+  const periodMs = Number(stream.periodSeconds) * 1000;
+  if (!Number.isFinite(startMs) || !(periodMs > 0)) return null;
+  const endMs = stream.endTime ? toMs(stream.endTime) : Infinity;
+  const maxK = stream.scheduledPeriods === null || stream.scheduledPeriods === undefined
+    ? Infinity
+    : Number(stream.scheduledPeriods);
+  const lo = Math.max(1, Math.ceil((window.startMs - startMs) / periodMs));
+  const hi = Math.min(maxK, Math.floor((window.endMs - startMs) / periodMs), Math.floor((endMs - startMs) / periodMs));
+  const due = [];
+  for (let k = lo; k <= hi; k += 1) due.push({ k, dueMs: startMs + k * periodMs });
+  return due;
+}
+
+export function evaluateScheduledSettlements(stream, legId, window, { graceMs = 86_400_000, coverageToMs, scanByUpdateId = new Map() } = {}) {
+  const due = dueInstants(stream, window);
+  const empty = { due: 0, settledOnTime: 0, late: 0, missing: 0, uncorroborated: 0, pending: 0 };
+  if (due === null) return { status: 'fail', reasons: ['invalid_schedule'], ...empty };
+  const settledBySequence = new Map();
+  for (const ev of stream.events ?? []) {
+    const k = intOf(ev.sequence);
+    if (ev.type === 'settled' && k !== undefined && !settledBySequence.has(k)) settledBySequence.set(k, ev);
+  }
+  const seq = { onTime: [], late: [], missing: [], uncorroborated: [], pending: [] };
+  for (const { k, dueMs } of due) {
+    const settled = settledBySequence.get(k);
+    if (!settled) {
+      (coverageToMs < dueMs + graceMs ? seq.pending : seq.missing).push(k);
+      continue;
+    }
+    (toMs(settled.at) <= dueMs + graceMs ? seq.onTime : seq.late).push(k);
+    const row = settled.settlementId ? scanByUpdateId.get(settled.settlementId) : undefined;
+    const corroborated = row?.kind === 'settle_batch'
+      && row.streamId === stream.streamId
+      && sequenceOf(row) === k
+      && (row.legs ?? []).some((l) => l.legId === legId);
+    if (!corroborated) seq.uncorroborated.push(k);
+  }
+  const reasons = [
+    ...(due.length ? [] : ['no_due_settlements_in_window']),
+    ...seq.missing.map((k) => `missing_settlement:${k}`),
+    ...seq.late.map((k) => `late_settlement:${k}`),
+    ...seq.uncorroborated.map((k) => `uncorroborated_settlement:${k}`),
+  ];
+  const status = reasons.length ? 'fail' : seq.pending.length ? 'pending' : 'pass';
+  if (status === 'pending') reasons.push('window_not_elapsed');
+  return {
+    status, reasons,
+    due: due.length, settledOnTime: seq.onTime.length, late: seq.late.length, missing: seq.missing.length,
+    uncorroborated: seq.uncorroborated.length, pending: seq.pending.length,
+    dueSequences: due.map((d) => d.k), lateSequences: seq.late, missingSequences: seq.missing,
+    uncorroboratedSequences: seq.uncorroborated, pendingSequences: seq.pending,
+  };
+}
+
+function lifecycleConflicts(stream) {
+  const bySequence = new Map();
+  for (const ev of stream.events ?? []) {
+    const k = intOf(ev.sequence);
+    if (ev.type !== 'settled' || k === undefined) continue;
+    if (!bySequence.has(k)) bySequence.set(k, []);
+    bySequence.get(k).push(ev);
+  }
+  return [...bySequence]
+    .filter(([, evs]) => new Set(evs.map((e) => e.settlementId)).size > 1)
+    .map(([k, evs]) => ({
+      source: 'lifecycle', streamId: stream.streamId, sequence: k,
+      counted: { updateId: evs[0].settlementId, recordTime: evs[0].at },
+      ignored: evs.slice(1).map((e) => ({ updateId: e.settlementId, recordTime: e.at })),
+    }));
+}
+
+function scanOnlyLifecycleOf(g, ctx) {
   const rows = [...new Map(g.rows.map((r) => [r.updateId ?? `t:${r.t}`, r])).values()]
     .filter((r) => Number.isFinite(r.t))
     .sort((a, b) => a.t - b.t);
@@ -301,22 +589,8 @@ function lifecycleOf(g, ctx) {
   }
 
   const reasons = [];
-  let windowInfo;
-  if (ctx.window) {
-    const { startMs, effectiveEndMs } = ctx.window;
-    const p = periodMs ?? 0;
-    const gaps = pairs.filter(([a, b]) => b >= startMs && a <= effectiveEndMs).map(([a, b]) => b - a);
-    const windowMaxGap = gaps.length ? Math.max(...gaps) : 0;
-    if (activatedMs > startMs + p || last < effectiveEndMs - p) reasons.push('outside_window');
-    if (windowMaxGap > gapLimit) reasons.push('gap');
-    windowInfo = {
-      maxGapDays: days(windowMaxGap),
-      settlementsInWindow: times.filter((t) => t >= startMs && t <= effectiveEndMs).length,
-    };
-  } else {
-    if (activeMs < ctx.qualifyDays * DAY_MS) reasons.push('too_short');
-    if (pairs.some(([a, b]) => b - a > gapLimit)) reasons.push('gap');
-  }
+  if (activeMs < ctx.qualifyDays * DAY_MS) reasons.push('too_short');
+  if (pairs.some(([a, b]) => b - a > gapLimit)) reasons.push('gap');
   if (rows.length < 2) reasons.push('insufficient_settlements');
 
   const latest = rows[rows.length - 1];
@@ -341,11 +615,10 @@ function lifecycleOf(g, ctx) {
     activeDays: days(activeMs),
     expectedPeriods,
     settlementSuccessPct: round(Math.min(1, rows.length / expectedPeriods) * 100, 1),
-    mode: ctx.window ? 'window' : 'lifetime',
+    mode: 'lifetime',
     qualifies: reasons.length === 0,
     reason: reasons[0] ?? null,
     reasons,
-    ...(windowInfo ? { window: windowInfo } : {}),
   };
 }
 
@@ -355,7 +628,6 @@ export function buildRelationships(evaluated, opts = {}) {
     qualifyDays: opts.qualifyDays ?? 30,
     maxGapFactor: opts.maxGapFactor ?? 1.5,
     sinceMs: toMs(opts.since),
-    window: opts.window !== undefined ? opts.window : resolveWindow(opts),
   };
   const groups = new Map();
   for (const e of evaluated) {
@@ -373,7 +645,7 @@ export function buildRelationships(evaluated, opts = {}) {
       g.rows.push({
         t: toMs(e.recordTime) ?? toMs(e.settledAt),
         updateId: e.updateId,
-        period: Number(e.period ?? cycleOf(e.ref)),
+        period: Number(sequenceOf(e)),
         activatedMs: toMs(e.activatedAt),
         appMeta: e.appMeta, integratorMeta: e.integratorMeta,
       });
@@ -383,7 +655,7 @@ export function buildRelationships(evaluated, opts = {}) {
   const excludedRelationships = [];
   for (const g of groups.values()) {
     if (!g.rows.some((r) => Number.isFinite(r.t))) continue;
-    const rec = lifecycleOf(g, ctx);
+    const rec = scanOnlyLifecycleOf(g, ctx);
     if (g.exclusion.size) {
       const exclusionReasonsList = EXCLUSION_REASONS.filter((r) => g.exclusion.has(r));
       excludedRelationships.push({
@@ -447,90 +719,351 @@ export function summarizeApps({ relationships, excludedRelationships }, { appNam
     .sort((x, y) => y.qualifyingRelationships - x.qualifyingRelationships || y.relationships - x.relationships);
 }
 
-export function buildLifecycleReport(evaluated, opts = {}) {
+export function collectionStatus(c, { requiredFrom, requiredTo } = {}) {
+  if (!c) {
+    return {
+      complete: false, coveredFrom: null, coveredTo: null, lastProcessedRecordTime: null, migrationIds: [],
+      pages: 0, stoppedReason: null, requiredFrom: iso(requiredFrom), requiredTo: iso(requiredTo),
+      incompleteReasons: ['not_collected'],
+    };
+  }
+  const coveredFromMs = toMs(c.coveredFrom);
+  const coveredToMs = c.stoppedReason === 'passed_until' ? toMs(c.until) : toMs(c.lastProcessedRecordTime);
+  const reasons = [];
+  if (c.stoppedReason !== 'passed_until' && c.stoppedReason !== 'end_of_data') reasons.push(`stopped:${c.stoppedReason ?? 'unknown'}`);
+  if (!Number.isFinite(coveredFromMs)) reasons.push('coverage_start_unknown');
+  else if (Number.isFinite(requiredFrom) && coveredFromMs > requiredFrom) reasons.push('starts_after_required_start');
+  if (!Number.isInteger(c.startMigrationId) || !Number.isInteger(c.earliestMigrationId)) reasons.push('migration_coverage_unknown');
+  else if (c.startMigrationId > c.earliestMigrationId) reasons.push('earlier_migration_not_scanned');
+  if (Number.isFinite(requiredTo) && !(coveredToMs >= requiredTo)) reasons.push('ends_before_required_end');
+  return {
+    complete: reasons.length === 0,
+    coveredFrom: c.coveredFrom ?? null,
+    coveredTo: iso(coveredToMs),
+    lastProcessedRecordTime: c.lastProcessedRecordTime ?? null,
+    migrationIds: c.migrationIds ?? [],
+    pages: c.pages ?? 0,
+    stoppedReason: c.stoppedReason ?? null,
+    requiredFrom: iso(requiredFrom),
+    requiredTo: iso(requiredTo),
+    incompleteReasons: reasons,
+  };
+}
+
+function kindCounts(evidence) {
+  const counts = Object.fromEntries(Object.entries(EVENT_KINDS).map(([kind, payment]) => [kind, { count: 0, countsAsPayment: payment }]));
+  for (const e of evidence) {
+    counts[e.kind] ??= { count: 0, countsAsPayment: false };
+    counts[e.kind].count += 1;
+  }
+  return counts;
+}
+
+const ELIGIBILITY = ['verified_featured_app', 'registered_not_featured', 'unregistered_payer'];
+const passes = (check) => check.status === 'pass';
+
+function tally(rels) {
+  const a = (r) => passes(r.activeThroughoutWindow);
+  const b = (r) => passes(r.scheduledSettlementsSucceeded);
+  return {
+    relationships: rels.length,
+    qualifying: rels.filter((r) => r.qualifies).length,
+    activeThroughoutWindow: rels.filter(a).length,
+    scheduledSettlementsSucceeded: rels.filter(b).length,
+    activeOnly: rels.filter((r) => a(r) && !b(r)).length,
+    settlementsOnly: rels.filter((r) => b(r) && !a(r)).length,
+  };
+}
+
+function summarizeMilestoneApps(relationships, excludedRelationships, appNames) {
+  const apps = new Map();
+  const get = (r) => {
+    if (!apps.has(r.app)) apps.set(r.app, { app: r.app, eligibility: r.eligibility, rels: [], excluded: [] });
+    return apps.get(r.app);
+  };
+  for (const r of relationships) get(r).rels.push(r);
+  for (const r of excludedRelationships) get(r).excluded.push(r);
+  return [...apps.values()]
+    .map((a) => {
+      const t = tally(a.rels);
+      return {
+        app: a.app,
+        name: appNames[a.app]?.name ?? a.app,
+        eligibility: a.eligibility,
+        featuredApp: a.eligibility === 'verified_featured_app',
+        relationships: t.relationships,
+        qualifying: t.qualifying,
+        activeThroughoutWindow: t.activeThroughoutWindow,
+        scheduledSettlementsSucceeded: t.scheduledSettlementsSucceeded,
+        excludedRelationships: countByReason(a.excluded),
+        nonQualifying: a.rels.filter((r) => !r.qualifies).map((r) => ({ relationship: r.relationship, reasons: r.reasons })),
+      };
+    })
+    .sort((x, y) => Number(y.featuredApp) - Number(x.featuredApp) || y.qualifying - x.qualifying || y.relationships - x.relationships);
+}
+
+export function buildLifecycleReport(evidence, opts = {}) {
   const qualifyDays = opts.qualifyDays ?? 30;
   const maxGapFactor = opts.maxGapFactor ?? 1.5;
+  const settleGraceSeconds = opts.settleGraceSeconds ?? 86400;
+  const graceMs = settleGraceSeconds * 1000;
   const targetApps = opts.targetApps ?? 5;
   const targetStreams = opts.targetStreams ?? 50;
-  const window = resolveWindow({ ...opts, qualifyDays });
-  const { relationships, excludedRelationships } = buildRelationships(evaluated, { ...opts, qualifyDays, maxGapFactor, window });
-  const perApp = summarizeApps({ relationships, excludedRelationships }, opts);
+  const registry = opts.registry ?? new Map();
+  const featuredApps = opts.featuredApps ?? new Set();
+  const excludeParties = opts.excludeParties ?? new Set();
+  const appNames = opts.appNames ?? {};
+  const window = resolveWindow({ windowStart: opts.windowStart, windowEnd: opts.windowEnd, qualifyDays });
+  const lifecycle = opts.lifecycle ? parseLifecycle(opts.lifecycle) : undefined;
+  const sinceMs = toMs(opts.since);
+  const untilMs = toMs(opts.until);
+  const requiredEndMs = window ? window.endMs + graceMs : undefined;
+  const fromMs = maxOf(sinceMs, window?.startMs);
+  const toBound = minOf(untilMs, requiredEndMs);
 
-  const asOfMs = toMs(opts.asOf) ?? Date.now();
-  let elapsedMs;
-  if (window) {
-    elapsedMs = Math.max(0, Math.min(window.endMs, asOfMs) - window.startMs);
-  } else {
-    const starts = relationships.map((r) => toMs(r.activatedAt)).filter(Number.isFinite);
-    const startMs = toMs(opts.since) ?? (starts.length ? Math.min(...starts) : asOfMs);
-    elapsedMs = Math.max(0, asOfMs - startMs);
-  }
-  const observationDays = {
-    elapsed: days(elapsedMs),
-    required: qualifyDays,
-    complete: window
-      ? asOfMs >= window.endMs && window.endMs - window.startMs >= qualifyDays * DAY_MS
-      : elapsedMs >= qualifyDays * DAY_MS,
+  const normalized = normalizeEvidence(evidence, { fromMs, toMs: toBound });
+  const payments = evaluateEvidence(normalized.evidence.filter((e) => e.countsAsPayment), { excludeParties, registry });
+  const scanOnly = buildRelationships(payments, { registry, qualifyDays, maxGapFactor, since: iso(fromMs) ?? undefined });
+  const scanOnlyUnverified = {
+    label: 'UNVERIFIED: lifetime heuristics inferred from public Scan settlements only; informational, not milestone evidence',
+    qualifyDays, maxGapFactor,
+    relationships: scanOnly.relationships,
+    excludedRelationships: scanOnly.excludedRelationships,
+    perApp: summarizeApps(scanOnly, { appNames, registryApps: opts.registryApps ?? new Set(Object.keys(appNames)) }),
+    settlementSuccess: successOf(scanOnly.relationships),
   };
 
-  const qualifying = relationships.filter((r) => r.qualifies);
-  const verifiedApps = perApp.filter((a) => a.verifiedQualifyingRelationships > 0).map((a) => a.app);
-  const anyApps = perApp.filter((a) => a.qualifyingRelationships > 0).map((a) => a.app);
-  const success = successOf(relationships);
+  const collection = collectionStatus(opts.collection, { requiredFrom: minOf(sinceMs, window?.startMs), requiredTo: requiredEndMs });
+  const conflicts = [...normalized.conflicts];
+  const relationships = [];
+  const excludedRelationships = [];
+  let lifecycleCoverage = null;
+  if (window && lifecycle) {
+    const coverageToMs = toMs(lifecycle.coverage.toRecordTime);
+    const scanByUpdateId = new Map(payments.filter((p) => p.kind === 'settle_batch').map((p) => [p.updateId, p]));
+    const tagByStream = new Map();
+    for (const p of payments) {
+      if (p.streamId && !tagByStream.has(p.streamId)) tagByStream.set(p.streamId, p);
+    }
+    for (const stream of lifecycle.streams) {
+      conflicts.push(...lifecycleConflicts(stream));
+      const active = evaluateActiveThroughout(activeIntervals(stream.events), window, coverageToMs);
+      const tag = tagByStream.get(stream.streamId) ?? {};
+      const attribution = attribute({ sender: stream.payer, integratorMeta: tag.integratorMeta, appMeta: tag.appMeta }, registry);
+      const registryApp = registry.get(stream.payer);
+      const eligibility = !registryApp
+        ? 'unregistered_payer'
+        : featuredApps.has(registryApp) ? 'verified_featured_app' : 'registered_not_featured';
+      for (const leg of stream.legs) {
+        const scheduled = evaluateScheduledSettlements(stream, leg.legId, window, { graceMs, coverageToMs, scanByUpdateId });
+        const rec = {
+          relationship: `${stream.streamId}/${leg.legId}`, streamId: stream.streamId, legId: leg.legId,
+          payer: stream.payer, receiver: leg.receiver,
+          app: attribution.app, attributedBy: attribution.source, eligibility,
+          activeThroughoutWindow: active,
+          scheduledSettlementsSucceeded: scheduled,
+          qualifies: passes(active) && passes(scheduled),
+          reasons: [...active.reasons, ...scheduled.reasons],
+        };
+        const exclusion = exclusionReasons(stream.payer, leg.receiver, excludeParties);
+        if (exclusion.length) {
+          excludedRelationships.push({ ...rec, qualifies: false, excluded: true, exclusionReason: exclusion[0], exclusionReasons: exclusion });
+        } else {
+          relationships.push(rec);
+        }
+      }
+    }
+    const lifecycleStreams = new Set(lifecycle.streams.map((s) => s.streamId));
+    lifecycleCoverage = {
+      operator: lifecycle.operator ?? null,
+      generatedAt: lifecycle.generatedAt ?? null,
+      fromOffset: lifecycle.coverage.fromOffset ?? null,
+      toOffset: lifecycle.coverage.toOffset ?? null,
+      toRecordTime: lifecycle.coverage.toRecordTime,
+      complete: lifecycle.coverage.complete === true,
+      coversWindow: coverageToMs >= requiredEndMs,
+      streams: lifecycle.streams.length,
+      scanStreamsNotInLifecycle: [...new Set(payments.filter((p) => p.kind === 'settle_batch' && p.streamId && !lifecycleStreams.has(p.streamId)).map((p) => p.streamId))],
+    };
+  }
+
+  const featured = relationships.filter((r) => r.eligibility === 'verified_featured_app');
+  const ecosystem = relationships.filter((r) => r.eligibility !== 'verified_featured_app');
+  const featuredTally = tally(featured);
+  const ecosystemTally = tally(ecosystem);
+  const featuredQualifying = featured.filter((r) => r.qualifies);
+  const verifiedApps = [...new Set(featuredQualifying.map((r) => r.app))].sort();
+  const ecosystemQualifying = ecosystem.filter((r) => r.qualifies);
+
+  let status;
+  let reason = null;
+  const incompleteReasons = [];
+  if (!window) {
+    status = 'unverified';
+    reason = 'window_start_required';
+  } else if (!lifecycle) {
+    status = 'unverified';
+    reason = 'lifecycle_file_required';
+  } else {
+    if (!collection.complete) incompleteReasons.push('scan_collection_incomplete');
+    if (!lifecycleCoverage.complete) incompleteReasons.push('lifecycle_coverage_incomplete');
+    if (!lifecycleCoverage.coversWindow) incompleteReasons.push('window_not_elapsed');
+    if (featured.some((r) => r.activeThroughoutWindow.status === 'pending' || r.scheduledSettlementsSucceeded.status === 'pending')) {
+      incompleteReasons.push('relationships_pending');
+    }
+  }
+  const final = status === undefined && incompleteReasons.length === 0;
+  const appsMet = final && verifiedApps.length >= targetApps;
+  const streamsMet = final && featuredQualifying.length >= targetStreams;
+  if (status === undefined) status = !final ? 'incomplete' : appsMet && streamsMet ? 'passed' : 'not_met';
+
   const milestone = {
-    mode: window ? 'window' : 'lifetime',
-    qualifyDays, maxGapFactor,
+    status,
+    reason,
+    incompleteReasons,
     window: window ? { start: window.start, end: window.end } : null,
-    observationDays,
-    verifiedFeaturedApps: {
-      count: verifiedApps.length, target: targetApps,
-      met: verifiedApps.length >= targetApps && observationDays.complete,
-      apps: verifiedApps,
-      unverifiedAppsWithQualifyingStream: anyApps.filter((a) => !verifiedApps.includes(a)),
+    qualifyDays,
+    settleGraceSeconds,
+    verifiedFeaturedApps: { count: verifiedApps.length, target: targetApps, met: appsMet, apps: verifiedApps },
+    qualifyingStreams: { count: featuredQualifying.length, target: targetStreams, met: streamsMet },
+    activeThroughoutWindow: { count: featuredTally.activeThroughoutWindow, activeOnly: featuredTally.activeOnly },
+    scheduledSettlementsSucceeded: { count: featuredTally.scheduledSettlementsSucceeded, settlementsOnly: featuredTally.settlementsOnly },
+    ecosystemAdoption: {
+      ...ecosystemTally,
+      byEligibility: Object.fromEntries(ELIGIBILITY.slice(1).map((e) => [e, ecosystemQualifying.filter((r) => r.eligibility === e).length])),
+      apps: [...new Set(ecosystemQualifying.map((r) => r.app))].sort(),
     },
-    qualifyingRecipientStreams: {
-      count: qualifying.length, target: targetStreams,
-      met: qualifying.length >= targetStreams && observationDays.complete,
-      verified: qualifying.filter((r) => r.attributedBy === 'registry').length,
-      byKind: {
-        distribution: qualifying.filter((r) => r.kind === 'distribution').length,
-        direct: qualifying.filter((r) => r.kind === 'direct').length,
-      },
-    },
-    settlementSuccessPct: success.pct,
-    settlementsObserved: success.observed,
-    settlementsExpected: success.expected,
     excludedRelationships: countByReason(excludedRelationships),
+    collection,
+    lifecycleCoverage,
+    conflicts,
   };
   return {
-    config: { qualifyDays, maxGapFactor, window: milestone.window, targetApps, targetStreams },
-    milestone, perApp, relationships, excludedRelationships,
+    config: {
+      qualifyDays, settleGraceSeconds, maxGapFactor, window: milestone.window, targetApps, targetStreams,
+      featuredApps: [...featuredApps].sort(),
+    },
+    milestone,
+    perApp: summarizeMilestoneApps(relationships, excludedRelationships, appNames),
+    relationships,
+    excludedRelationships,
+    scanOnlyUnverified,
+    payments,
+    evidence: normalized.evidence,
+    eventKinds: kindCounts(normalized.evidence),
+    evidenceFilter: { ...normalized.stats, from: iso(fromMs), to: iso(toBound) },
   };
 }
 
 export function formatLifecycleTable(lifecycle) {
-  const cols = [['App', 28], ['Qualifying streams', 18], ['Total relationships', 19], ['Days active (max)', 17]];
+  const cols = [['App', 28], ['Featured', 8], ['Qualifying', 10], ['Active (A)', 10], ['Settled (B)', 11], ['Relationships', 13]];
   const row = (cells) => cells.map((c, i) => String(c).padEnd(cols[i][1])).join(' | ');
   const lines = [row(cols.map(([h]) => h)), cols.map(([, w]) => '-'.repeat(w)).join('-+-')];
   for (const a of lifecycle.perApp) {
-    lines.push(row([`${a.name}${a.verified ? '' : ' (unverified)'}`.slice(0, 28), a.qualifyingRelationships, a.relationships, a.maxActiveDays]));
+    lines.push(row([
+      a.name.slice(0, 28), a.featuredApp ? 'yes' : 'no', a.qualifying,
+      a.activeThroughoutWindow, a.scheduledSettlementsSucceeded, a.relationships,
+    ]));
   }
   const m = lifecycle.milestone;
   const ex = m.excludedRelationships;
+  const eco = m.ecosystemAdoption;
+  const c = m.collection;
+  const lc = m.lifecycleCoverage;
+  const kinds = Object.entries(lifecycle.eventKinds ?? {})
+    .filter(([, v]) => v.count)
+    .map(([k, v]) => `${k}=${v.count}${v.countsAsPayment ? ' (payment)' : ''}`);
+  const s = lifecycle.scanOnlyUnverified;
   lines.push(
     '',
-    `Milestone (${m.mode}${m.window ? ` ${m.window.start} → ${m.window.end}` : ''}):`,
+    `Milestone status: ${m.status.toUpperCase()}` +
+      `${m.reason ? ` (${m.reason})` : ''}${m.incompleteReasons.length ? ` (${m.incompleteReasons.join(', ')})` : ''}`,
+    `  Window: ${m.window ? `${m.window.start} → ${m.window.end}` : 'not set'}, settle grace ${m.settleGraceSeconds}s`,
     `  Verified featured apps with >=1 qualifying stream: ${m.verifiedFeaturedApps.count} / ${m.verifiedFeaturedApps.target}`,
-    `  Qualifying recipient streams: ${m.qualifyingRecipientStreams.count} / ${m.qualifyingRecipientStreams.target}` +
-      ` (registry-verified ${m.qualifyingRecipientStreams.verified})`,
-    `  Observation window: ${m.observationDays.elapsed} / ${m.observationDays.required} days` +
-      `${m.observationDays.complete ? '' : ' (incomplete)'}`,
-    `  Settlement success: ${m.settlementSuccessPct ?? 'n/a'}%` +
-      ` (${m.settlementsObserved} of ${m.settlementsExpected} expected periods)`,
+    `  Qualifying streams (featured apps, A and B): ${m.qualifyingStreams.count} / ${m.qualifyingStreams.target}`,
+    `  Active throughout window (A): ${m.activeThroughoutWindow.count} (A only ${m.activeThroughoutWindow.activeOnly})`,
+    `  Scheduled settlements succeeded (B): ${m.scheduledSettlementsSucceeded.count}` +
+      ` (B only ${m.scheduledSettlementsSucceeded.settlementsOnly})`,
+    `  Ecosystem adoption (not counted): ${eco.qualifying} qualifying of ${eco.relationships} relationships` +
+      ` (${Object.entries(eco.byEligibility).map(([k, v]) => `${k}=${v}`).join(', ')})`,
+    `  Scan collection: ${c.complete ? 'complete' : `INCOMPLETE (${c.incompleteReasons.join(', ')})`}` +
+      ` ${c.coveredFrom ?? '?'} → ${c.coveredTo ?? '?'}, migrations [${c.migrationIds.join(', ')}], pages ${c.pages}`,
+    `  Lifecycle coverage: ${lc ? `${lc.complete ? 'complete' : 'INCOMPLETE'} to ${lc.toRecordTime}, ${lc.streams} streams` : 'none'}`,
+    `  Conflicts: ${m.conflicts.length}`,
     `  Excluded relationships: ${ex.total}` +
       ` (${Object.entries(ex.byReason).map(([k, v]) => `${k}=${v}`).join(', ')})`,
+    `  Scan events by kind: ${kinds.length ? kinds.join(', ') : 'none'}`,
+    '',
+    'Scan-only lifetime numbers (UNVERIFIED, informational):',
+    `  Relationships ${s.relationships.length}, meeting lifetime heuristics ${s.relationships.filter((r) => r.qualifies).length},` +
+      ` settlement success ${s.settlementSuccess.pct ?? 'n/a'}%`,
   );
   return lines.join('\n');
+}
+
+export async function detectStartMigration(fetchPage, since, maxSteps = 64) {
+  let m = 0;
+  for (let i = 0; i < maxSteps; i += 1) {
+    const first = ((await fetchPage({ after_record_time: since, after_migration_id: m })).transactions ?? [])[0];
+    if (!first) return m;
+    const found = Number(first.migration_id ?? m);
+    if (found <= m) return m;
+    m = found;
+  }
+  return m;
+}
+
+export async function collectUpdates({ fetchPage, state, since, until, maxPages = 2000, onPage = () => {} }) {
+  const sinceMs = toMs(since);
+  const untilMs = toMs(until);
+  state.evidence ??= [];
+  state.scanned ??= 0;
+  state.collection ??= {};
+  const known = new Map();
+  for (const e of state.evidence) {
+    if (e.contractId && LINKABLE_KINDS.has(e.kind)) known.set(e.contractId, e);
+  }
+  const seen = new Set(state.evidence.map((e) => evidenceKey(classifyLegacy(e))));
+  const migrations = new Set(state.collection.migrationIds ?? []);
+  let pages = 0;
+  let stoppedReason = 'page_cap';
+  outer: while (pages < maxPages) {
+    pages += 1;
+    const txs = (await fetchPage(state.cursor)).transactions ?? [];
+    if (!txs.length) {
+      stoppedReason = 'end_of_data';
+      break;
+    }
+    for (const tx of txs) {
+      const t = toMs(tx.record_time);
+      if (t > untilMs) {
+        stoppedReason = 'passed_until';
+        break outer;
+      }
+      state.scanned += 1;
+      const migrationId = tx.migration_id ?? state.cursor.after_migration_id;
+      if (!(t < sinceMs)) {
+        for (const rec of evidenceFromTransaction(tx, known)) {
+          const key = evidenceKey(rec);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          state.evidence.push(rec);
+        }
+      }
+      migrations.add(migrationId);
+      state.cursor = { after_record_time: tx.record_time, after_migration_id: migrationId };
+      state.collection.lastProcessedRecordTime = tx.record_time;
+    }
+    state.collection.migrationIds = [...migrations].sort((a, b) => a - b);
+    onPage(state);
+  }
+  Object.assign(state.collection, {
+    pages: (state.collection.pages ?? 0) + pages,
+    stoppedReason,
+    until,
+    migrationIds: [...migrations].sort((a, b) => a - b),
+  });
+  return state;
 }
 
 function range(values) {
@@ -551,6 +1084,9 @@ async function main() {
     ? JSON.parse(readFileSync(env('INTEGRATORS'), 'utf8'))
     : { apps: {} };
   const partyToApp = registryFrom(integrators);
+  const featuredApps = featuredAppsFrom(integrators);
+  const lifecycle = LIFECYCLE_FILE ? parseLifecycle(JSON.parse(readFileSync(LIFECYCLE_FILE, 'utf8'))) : undefined;
+  const window = resolveWindow({ windowStart: WINDOW_START || undefined, windowEnd: WINDOW_END || undefined, qualifyDays: QUALIFY_DAYS });
 
   // -------------------------------------------------------------------------
   // Scan paging
@@ -567,21 +1103,9 @@ async function main() {
     return JSON.parse(t);
   }
 
-  /**
-   * Synchronizer migrations restart the update stream: the `after` cursor
-   * is ordered by (migration_id, record_time), so paging must start at the
-   * CURRENT migration or it replays the entire prior-era history (MainNet
-   * is past migration 1; TestNet was on 1). Auto-detect: highest migration
-   * id that still has records after SINCE. Override with MIGRATION_ID.
-   */
-  async function detectMigrationId() {
-    if (env('MIGRATION_ID')) return Number(env('MIGRATION_ID'));
-    for (let m = 12; m >= 0; m--) {
-      const res = await page({ after_record_time: SINCE, after_migration_id: m });
-      if ((res.transactions ?? []).length > 0) return m;
-    }
-    return 1;
-  }
+  const requiredFrom = iso(minOf(toMs(SINCE), window?.startMs));
+  const earliestMigrationId = await detectStartMigration(page, requiredFrom);
+  const startMigrationId = env('MIGRATION_ID') ? Number(env('MIGRATION_ID')) : earliestMigrationId;
 
   // -------------------------------------------------------------------------
   // State (incremental mode)
@@ -589,55 +1113,47 @@ async function main() {
 
   const state = STATE_FILE && existsSync(STATE_FILE)
     ? JSON.parse(readFileSync(STATE_FILE, 'utf8'))
-    : { cursor: { after_record_time: SINCE, after_migration_id: await detectMigrationId() }, scanned: 0, evidence: [] };
-  console.error(`starting at migration_id=${state.cursor.after_migration_id}, record_time=${state.cursor.after_record_time}`);
+    : {
+        cursor: { after_record_time: SINCE, after_migration_id: startMigrationId },
+        scanned: 0,
+        evidence: [],
+        collection: { coveredFrom: SINCE, startMigrationId, pages: 0, migrationIds: [] },
+      };
+  state.collection ??= {};
+  state.collection.earliestMigrationId = earliestMigrationId;
+  console.error(`starting at migration_id=${state.cursor.after_migration_id}, record_time=${state.cursor.after_record_time}` +
+    ` (earliest migration with data after ${requiredFrom}: ${earliestMigrationId})`);
 
   const saveState = () => {
     if (STATE_FILE) writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
   };
-
-  let pages = 0;
-  outer: while (pages < MAX_PAGES) {
-    pages += 1;
-    const res = await page(state.cursor);
-    const txs = res.transactions ?? [];
-    if (!txs.length) break;
-    for (const tx of txs) {
-      if (tx.record_time > UNTIL) break outer;
-      state.scanned += 1;
-      for (const ev of Object.values(tx.events_by_id ?? {})) {
-        const found = attributionOf(ev);
-        if (!found) continue;
-        state.evidence.push({ ...found, ...attribute(found, partyToApp), recordTime: tx.record_time, updateId: tx.update_id });
-        break; // one count per transaction
-      }
-      state.cursor = { after_record_time: tx.record_time, after_migration_id: tx.migration_id ?? 1 };
-    }
-    saveState();
-  }
+  await collectUpdates({ fetchPage: page, state, since: SINCE, until: UNTIL, maxPages: MAX_PAGES, onPage: saveState });
   saveState();
 
   // -------------------------------------------------------------------------
   // Per-app rollup
   // -------------------------------------------------------------------------
 
-  const evaluated = evaluateEvidence(state.evidence, { excludeParties, registry: partyToApp });
+  const lifecycleReport = buildLifecycleReport(state.evidence, {
+    registry: partyToApp,
+    featuredApps,
+    appNames: integrators.apps ?? {},
+    registryApps: new Set(Object.keys(integrators.apps ?? {})),
+    excludeParties,
+    lifecycle,
+    qualifyDays: QUALIFY_DAYS, maxGapFactor: MAX_GAP_FACTOR, settleGraceSeconds: SETTLE_GRACE_SECONDS,
+    windowStart: WINDOW_START || undefined, windowEnd: WINDOW_END || undefined,
+    since: SINCE, until: UNTIL,
+    targetApps: TARGET_APPS, targetStreams: TARGET_STREAMS,
+    collection: state.collection,
+  });
+  const milestoneByApp = new Map(lifecycleReport.perApp.map((a) => [a.app, a]));
+  const evaluated = lifecycleReport.payments;
   const included = evaluated.filter((e) => !e.excluded);
   const legAmount = (e) => keptLegs(e).reduce((s, l) => s + Number(l.amount ?? 0), 0);
   const keptReceivers = (e) => keptLegs(e).map((l) => l.receiver).filter(Boolean);
   const keptRelationships = (e) => (e.streamId ? keptLegs(e).map((l) => l.relationship) : []);
-
-  const lifecycle = buildLifecycleReport(evaluated, {
-    registry: partyToApp,
-    appNames: integrators.apps ?? {},
-    registryApps: new Set(Object.keys(integrators.apps ?? {})),
-    qualifyDays: QUALIFY_DAYS, maxGapFactor: MAX_GAP_FACTOR,
-    windowStart: WINDOW_START || undefined, windowEnd: WINDOW_END || undefined,
-    since: SINCE,
-    asOf: new Date(Math.min(Date.now(), toMs(UNTIL) ?? Date.now())).toISOString(),
-    targetApps: TARGET_APPS, targetStreams: TARGET_STREAMS,
-  });
-  const lifecycleByApp = new Map(lifecycle.perApp.map((a) => [a.app, a]));
+  const streamKey = (e) => e.streamId ?? streamOf(e.ref);
 
   const apps = new Map();
   for (const e of included) {
@@ -647,12 +1163,12 @@ async function main() {
       settlements: 0, totalAmount: 0,
       streams: new Set(), senders: new Set(), receivers: new Set(),
       batchRecords: new Set(), relationships: new Set(), activatedAt: [], settledAt: [],
-      bySource: { registry: 0, tag: 0, namespace: 0 }, tagMismatches: 0,
+      bySource: { registry: 0, tag: 0, namespace: 0 }, byKind: {}, tagMismatches: 0,
       firstSeen: e.recordTime, lastSeen: e.recordTime,
     };
     a.settlements += 1;
     a.totalAmount += legAmount(e);
-    a.streams.add(streamOf(e.ref));
+    a.streams.add(streamKey(e));
     if (e.streamId) a.batchRecords.add(e.streamId);
     for (const relationship of keptRelationships(e)) a.relationships.add(relationship);
     if (e.activatedAt) a.activatedAt.push(e.activatedAt);
@@ -660,6 +1176,7 @@ async function main() {
     if (e.sender) a.senders.add(e.sender);
     for (const r of keptReceivers(e)) a.receivers.add(r);
     a.bySource[e.source ?? 'namespace'] += 1;
+    a.byKind[e.kind] = (a.byKind[e.kind] ?? 0) + 1;
     if (e.tagMismatch) a.tagMismatches += 1;
     if (e.recordTime < a.firstSeen) a.firstSeen = e.recordTime;
     if (e.recordTime > a.lastSeen) a.lastSeen = e.recordTime;
@@ -670,16 +1187,18 @@ async function main() {
     .map((a) => {
       const trafficBytes = a.settlements * BYTES_PER_SETTLEMENT;
       const trafficUsd = (trafficBytes / 1e6) * TRAFFIC_PRICE_USD_PER_MB;
-      const lc = lifecycleByApp.get(a.app);
+      const ms = milestoneByApp.get(a.app);
       return {
         app: a.app, name: a.name,
+        featuredApp: featuredApps.has(a.app),
         settlements: a.settlements,
+        settlementsByKind: a.byKind,
         totalAmountSettled: Number(a.totalAmount.toFixed(10)),
         distinctStreams: a.streams.size,
         distributionRecords: a.batchRecords.size,
         recipientRelationships: a.relationships.size,
-        qualifyingRelationships: lc?.qualifyingRelationships ?? 0,
-        excludedRelationships: lc?.excludedRelationships.total ?? 0,
+        milestoneQualifyingRelationships: ms?.qualifying ?? 0,
+        milestoneExcludedRelationships: ms?.excludedRelationships.total ?? 0,
         activatedAtRange: range(a.activatedAt),
         settledAtRange: range(a.settledAt),
         distinctSenders: a.senders.size,
@@ -733,6 +1252,7 @@ async function main() {
       updateId: e.updateId, recordTime: e.recordTime, sender: e.sender,
       registryApp: e.app, tagApp: e.tagApp, ref: e.ref,
     }));
+  const milestone = lifecycleReport.milestone;
   const report = {
     generatedAt: new Date().toISOString(),
     scanUrl: SCAN,
@@ -740,49 +1260,63 @@ async function main() {
     method: {
       metaKey: META_KEY, appMetaKey: APP_META_KEY, integratorMetaKey: INTEGRATOR_META_KEY, refPattern: REF_PATTERN.source,
       excludedParties: excludeParties.size, incremental: Boolean(STATE_FILE),
+      lifecycleFile: LIFECYCLE_FILE || null,
       attribution: 'registry-first: payer party authoritative; cantonstreams.dev/integrator (else app) tag is a flagged hint',
       eligibility: 'per leg: relationship excluded when payer or receiver is an excluded party, or payer == receiver',
-      qualification: lifecycle.config,
+      featuredApps: 'only relationships whose payer party is registered under an INTEGRATORS app with featuredApp: true count toward the targets',
+      payments: `only ${Object.keys(EVENT_KINDS).filter(countsAsPayment).join(', ')} count as payments; funding, authorization and pending events are reported per kind`,
+      qualification: 'A: one active interval (lifecycle) covers the whole window; B: every due settlement in the window settled by due + grace and corroborated by a Scan SettleBatch',
+      config: lifecycleReport.config,
     },
     networkTransactionsScanned: state.scanned,
+    collection: milestone.collection,
+    eventKinds: lifecycleReport.eventKinds,
+    evidenceFilter: lifecycleReport.evidenceFilter,
     totals: {
-      settlements: included.length,
+      payments: included.length,
       excludedAsAffiliate: evaluated.length - included.length,
-      partiallyExcludedSettlements: included.filter((e) => e.excludedLegs?.length).length,
+      partiallyExcludedPayments: included.filter((e) => e.excludedLegs?.length).length,
       amountSettled: Number(included.reduce((s, e) => s + legAmount(e), 0).toFixed(10)),
       distinctApps: perApp.length,
-      distinctStreams: new Set(included.map((e) => streamOf(e.ref))).size,
+      distinctStreams: new Set(included.map(streamKey)).size,
       distributionRecords: new Set(included.filter((e) => e.streamId).map((e) => e.streamId)).size,
       recipientRelationships: new Set(included.flatMap(keptRelationships)).size,
-      qualifyingRelationships: lifecycle.relationships.filter((r) => r.qualifies).length,
-      excludedRelationships: lifecycle.excludedRelationships.length,
+      milestoneQualifyingStreams: milestone.qualifyingStreams.count,
+      milestoneExcludedRelationships: lifecycleReport.excludedRelationships.length,
+      conflicts: milestone.conflicts.length,
       tagMismatches: tagMismatches.length,
     },
-    milestone: lifecycle.milestone,
+    milestone,
     perApp,
-    perAppLifecycle: lifecycle.perApp,
-    relationships: lifecycle.relationships,
-    excludedRelationships: lifecycle.excludedRelationships,
+    perAppMilestone: lifecycleReport.perApp,
+    relationships: lifecycleReport.relationships,
+    excludedRelationships: lifecycleReport.excludedRelationships,
+    scanOnlyUnverified: lifecycleReport.scanOnlyUnverified,
     perAgreement,
     tagMismatches,
-    evidence: STATE_FILE ? `see ${STATE_FILE}` : evaluated,
+    evidence: STATE_FILE ? `see ${STATE_FILE}` : lifecycleReport.evidence,
   };
   console.log(JSON.stringify(report, null, 2));
 
-  console.error('\nPer-app usage:');
+  console.error('\nPer-app usage (payments only):');
   for (const a of perApp) {
-    console.error(`  ${a.name.padEnd(28)} settlements=${String(a.settlements).padStart(5)}  ` +
+    console.error(`  ${a.name.padEnd(28)} payments=${String(a.settlements).padStart(5)}  ` +
       `amount=${String(a.totalAmountSettled).padStart(14)}  streams=${a.distinctStreams}  ` +
       `relationships=${a.recipientRelationships}  ` +
       `receivers=${a.distinctReceivers}  traffic≈${(a.imputedTrafficBytes / 1000).toFixed(1)}KB/$${a.imputedTrafficUsd}` +
       `${a.imputedBurnCc !== undefined ? `/${a.imputedBurnCc}CC` : ''}  active ${a.firstSeen.slice(0, 10)}→${a.lastSeen.slice(0, 10)}`);
   }
-  console.error(`\nLifecycle (qualify >= ${QUALIFY_DAYS}d, max gap ${MAX_GAP_FACTOR}× period):`);
-  console.error(formatLifecycleTable(lifecycle));
+  console.error(`\nM4 milestone (qualify = A active throughout ${QUALIFY_DAYS}d window AND B every due settlement on time` +
+    ` within ${SETTLE_GRACE_SECONDS}s and Scan-corroborated):`);
+  console.error(formatLifecycleTable(lifecycleReport));
   if (tagMismatches.length) {
     console.error(`\nWARNING: ${tagMismatches.length} settlement(s) where the integrator/app tag ` +
       `disagrees with the payer party's registered owner. Attribution used the registry (payer party), ` +
       `not the tag — see report.tagMismatches.`);
+  }
+  if (milestone.conflicts.length) {
+    console.error(`\nWARNING: ${milestone.conflicts.length} (streamId, sequence) claim(s) by more than one update id;` +
+      ` the first in record-time order was counted — see report.milestone.conflicts.`);
   }
   console.error(`\nReproduce with the same env — no privileged access required.`);
 }

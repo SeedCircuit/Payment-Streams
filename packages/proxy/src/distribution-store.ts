@@ -1,4 +1,14 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
 import { dirname } from 'node:path';
 
 interface StoreShape {
@@ -13,6 +23,7 @@ export class DistributionStore {
   private state: StoreShape = { activatedAt: {}, names: {}, creates: [] };
 
   constructor(private readonly file: string | undefined) {
+    if (file) acquireStateLock(file);
     if (file && existsSync(file)) {
       const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<StoreShape>;
       this.state = {
@@ -66,6 +77,46 @@ export class DistributionStore {
     writeFileSync(tmp, JSON.stringify(this.state));
     renameSync(tmp, this.file);
   }
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+export function acquireStateLock(file: string): void {
+  const lock = `${file}.lock`;
+  mkdirSync(dirname(lock), { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = openSync(lock, 'wx');
+      writeSync(fd, String(process.pid));
+      closeSync(fd);
+      const release = () => {
+        try {
+          if (readFileSync(lock, 'utf8') === String(process.pid)) unlinkSync(lock);
+        } catch {
+          return;
+        }
+      };
+      process.once('exit', release);
+      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      const holder = Number(readFileSync(lock, 'utf8'));
+      if (Number.isInteger(holder) && holder > 0 && holder !== process.pid && processAlive(holder)) {
+        throw new Error(
+          `Distribution state ${file} is in use by process ${holder}; run a single proxy instance per state file`,
+        );
+      }
+      unlinkSync(lock);
+    }
+  }
+  throw new Error(`Could not lock distribution state ${file}`);
 }
 
 export function loadIntegratorRegistry(file: string | undefined): Map<string, string> {

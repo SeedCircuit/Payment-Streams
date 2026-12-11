@@ -13,7 +13,8 @@ All notable changes to Canton Payment Streams are documented here. The format is
 - Batch streams take an optional name, and reusing an idempotency key with different terms answers `409 idempotency_key_reused`.
 - The dashboard's funding dialog shows the wallet balance, the amount reserved and what is left; active batches show the next payment, total paid and remaining reserve; invites show the total expected.
 - The reference operator writes a heartbeat (`HEARTBEAT_FILE`), and `scripts/distribution-health.mjs` alerts on a stale operator, overdue or unfunded periods, pending recipients near the deadline and low traffic, optionally through `ALERT_WEBHOOK_URL`.
-- The usage report qualifies each recipient relationship over a 30-day lifecycle (or an explicit window) and reports progress against the adoption targets.
+- The usage report qualifies each recipient relationship against the exported ledger lifecycle and configured schedule over an explicit window, reporting "active throughout the window" and "scheduled settlements succeeded" separately; only verified Featured App relationships count toward the targets, only completed payments count as payments, and an incomplete collection can never report the milestone as passed.
+- `scripts/distribution-lifecycle-export.mjs` exports each batch's lifecycle from the operator's ledger history for the usage report.
 - **Wallet sign-in.** With `PROXY_WALLET_LOGIN=true` a user proves control of their party by signing a one-time proxy challenge in their wallet; the proxy checks the key against the party's namespace and issues a short-lived session token (`/api/auth/challenge`, `/api/auth/verify`, `/api/auth/session`). The dashboard signs in automatically after connecting when built with `VITE_PROXY_AUTH=wallet-session`. See the wallet sign-in guide.
 - `PROXY_FEATURES` limits the route families a deployment serves; `/api/health` reports enabled features and the auth mode, and the dashboard hides switched-off pages.
 - dApp SDK wallets submit through `prepareExecuteAndWait`, so wallet-signed streams, inbox and distributions work with any CIP-103 wallet, not only Loop.
@@ -26,6 +27,9 @@ All notable changes to Canton Payment Streams are documented here. The format is
 - Cancelling a batch records a settlement that committed during the cancel before refunding, and retries if an allocation is consumed mid-cancel.
 - The usage report excludes affiliates per recipient leg instead of per settlement.
 - Secondary text in the dashboard has higher contrast.
+- Distribution settlements are recorded from the committed ledger transaction: the proxy verifies the batch, period, consumed allocations, legs, amounts, delivered holdings and replacement allocations before recording, for both normal recording and crash recovery. The reference operator sends only the settlement's update id.
+- Self-service creates are serialized so quota checks and counting cannot race, and the proxy locks its distribution state file against a second instance.
+- The health check keeps an alert pending until the webhook accepts it.
 
 ## [1.1.0] - 2026-12-10
 

@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import {
   attributionOf,
   buildLifecycleReport,
+  collectUpdates,
+  detectStartMigration,
   evaluateEvidence,
+  evidenceFromTransaction,
+  featuredAppsFrom,
   formatLifecycleTable,
   registryFrom,
 } from './scan-usage-report.mjs';
@@ -14,23 +18,32 @@ const at = (d) => new Date(T0 + d * DAY).toISOString();
 
 const PAYER_A = 'payer-a::1220aaaa';
 const PAYER_B = 'payer-b::1220bbbb';
+const PAYER_C = 'payer-c::1220c0c0';
+const PAYER_U = 'payer-u::1220abab';
 const AFFILIATE = 'affiliate-x::1220cccc';
 const R1 = 'receiver-1::1220dddd';
 const R2 = 'receiver-2::1220eeee';
 const R3 = 'receiver-3::1220ffff';
 
 const appNames = {
-  'app-a': { name: 'App A', parties: [PAYER_A] },
-  'app-b': { name: 'App B', parties: [PAYER_B] },
+  'app-a': { name: 'App A', parties: [PAYER_A], featuredApp: true },
+  'app-b': { name: 'App B', parties: [PAYER_B], featuredApp: true },
+  'app-c': { name: 'App C', parties: [PAYER_C] },
 };
 const registry = registryFrom({ apps: appNames });
-const registryApps = new Set(['app-a', 'app-b']);
+const featuredApps = featuredAppsFrom({ apps: appNames });
+const registryApps = new Set(Object.keys(appNames));
+const COMPLETE = {
+  coveredFrom: at(0), until: at(70), lastProcessedRecordTime: at(69), stoppedReason: 'passed_until',
+  startMigrationId: 1, earliestMigrationId: 1, migrationIds: [1], pages: 4,
+};
 
-function batch(streamId, payer, legs, settledDays, { activatedDay = 0, integrator } = {}) {
-  return settledDays.map((d, i) => ({
-    ref: `${streamId}:cycle-${i + 1}`,
+function settleRow(streamId, payer, legs, sequence, recordTime, updateId = `upd-${streamId}-${sequence}`, extra = {}) {
+  return {
+    kind: 'settle_batch',
+    countsAsPayment: true,
+    ref: `${streamId}:cycle-${sequence}`,
     appMeta: 'streams-operator',
-    integratorMeta: integrator,
     sender: payer,
     receiver: legs[0][1],
     receivers: [...new Set(legs.map(([, r]) => r))],
@@ -38,35 +51,43 @@ function batch(streamId, payer, legs, settledDays, { activatedDay = 0, integrato
     streamId,
     legs: legs.map(([legId, receiver]) => ({ legId, sender: payer, receiver, amount: 1 })),
     relationships: legs.map(([legId]) => `${streamId}/${legId}`),
-    period: String(i + 1),
+    sequence,
+    settledAt: recordTime,
+    recordTime,
+    updateId,
+    ...extra,
+  };
+}
+
+function batch(streamId, payer, legs, settledDays, { activatedDay = 0, integrator } = {}) {
+  return settledDays.map((d, i) => settleRow(streamId, payer, legs, i + 1, at(d), undefined, {
+    integratorMeta: integrator,
     ...(activatedDay === null ? {} : { activatedAt: at(activatedDay) }),
-    settledAt: at(d),
-    recordTime: at(d),
-    updateId: `upd-${streamId}-${i + 1}`,
   }));
 }
 
 function direct(streamId, payer, receiver, settledDays) {
   return settledDays.map((d, i) => ({
+    kind: 'direct_transfer_completed', countsAsPayment: true,
     ref: `${streamId}:cycle-${i + 1}`,
     sender: payer, receiver, amount: 1,
     recordTime: at(d), updateId: `upd-${streamId}-${i + 1}`,
   }));
 }
 
-const report = (evidence, opts = {}) =>
+const scanOnly = (evidence, opts = {}) =>
   buildLifecycleReport(evaluateEvidence(evidence, { registry, excludeParties: opts.excludeParties }), {
-    registry, registryApps, appNames, asOf: at(400), ...opts,
+    registry, registryApps, appNames, featuredApps, ...opts,
   });
-const rel = (lc, id) => lc.relationships.find((r) => r.relationship === id);
+const srel = (lc, id) => lc.scanOnlyUnverified.relationships.find((r) => r.relationship === id);
 
-test('4 weekly payments from day 0 end on day 28 and do not qualify; 5 do', () => {
-  const lc = report([
+test('scan-only: 4 weekly payments from day 0 end on day 28 and do not qualify; 5 do', () => {
+  const lc = scanOnly([
     ...batch('s4', PAYER_A, [['r1', R1]], [7, 14, 21, 28]),
     ...batch('s5', PAYER_A, [['r1', R1]], [7, 14, 21, 28, 35]),
   ]);
-  const four = rel(lc, 's4/r1');
-  const five = rel(lc, 's5/r1');
+  const four = srel(lc, 's4/r1');
+  const five = srel(lc, 's5/r1');
   assert.equal(four.activeDays, 28);
   assert.equal(four.qualifies, false);
   assert.deepEqual(four.reasons, ['too_short']);
@@ -78,19 +99,17 @@ test('4 weekly payments from day 0 end on day 28 and do not qualify; 5 do', () =
   assert.deepEqual(five.settlementUpdateIds, ['upd-s5-1', 'upd-s5-2', 'upd-s5-3', 'upd-s5-4', 'upd-s5-5']);
 });
 
-test('activation is inferred as first settlement minus one period when not stamped', () => {
-  const lc = report(batch('s5', PAYER_A, [['r1', R1]], [7, 14, 21, 28, 35], { activatedDay: null }));
-  const r = rel(lc, 's5/r1');
+test('scan-only: activation is inferred as first settlement minus one period when not stamped', () => {
+  const r = srel(scanOnly(batch('s5', PAYER_A, [['r1', R1]], [7, 14, 21, 28, 35], { activatedDay: null })), 's5/r1');
   assert.equal(r.activatedAtSource, 'inferred');
   assert.equal(r.activatedAt, at(0));
   assert.equal(r.qualifies, true);
 });
 
-test('a missed period (gap) disqualifies even when long enough', () => {
+test('scan-only: a missed period (gap) disqualifies even when long enough', () => {
   const evidence = batch('sg', PAYER_A, [['r1', R1]], [7, 14, 21, 35, 42, 49]);
-  evidence.forEach((e, i) => { e.period = String([1, 2, 3, 5, 6, 7][i]); });
-  const lc = report(evidence);
-  const r = rel(lc, 'sg/r1');
+  evidence.forEach((e, i) => { e.sequence = [1, 2, 3, 5, 6, 7][i]; });
+  const r = srel(scanOnly(evidence), 'sg/r1');
   assert.equal(r.activeDays, 49);
   assert.equal(r.maxGapDays, 14);
   assert.equal(r.qualifies, false);
@@ -99,145 +118,488 @@ test('a missed period (gap) disqualifies even when long enough', () => {
   assert.equal(r.settlementSuccessPct, 85.7);
 });
 
-test('a back-dated activation stamp cannot stretch the active period', () => {
-  const lc = report(batch('sb', PAYER_A, [['r1', R1]], [53, 60], { activatedDay: 0 }));
-  const r = rel(lc, 'sb/r1');
+test('scan-only: a back-dated activation stamp cannot stretch the active period', () => {
+  const r = srel(scanOnly(batch('sb', PAYER_A, [['r1', R1]], [53, 60], { activatedDay: 0 })), 'sb/r1');
   assert.equal(r.activeDays, 14);
-  assert.equal(r.qualifies, false);
   assert.ok(r.reasons.includes('too_short'));
 });
 
-test('authorizing well before the start does not count as a gap', () => {
-  const lc = report(batch('se', PAYER_A, [['r1', R1]], [17, 24, 31, 38, 45], { activatedDay: 0 }));
-  const r = rel(lc, 'se/r1');
-  assert.equal(r.activeDays, 35);
-  assert.equal(r.qualifies, true);
+test('scan-only: a single settlement never qualifies', () => {
+  const lc = scanOnly(batch('s1', PAYER_A, [['r1', R1], ['r2', R2]], [40], { activatedDay: 0 }));
+  assert.ok(srel(lc, 's1/r1').reasons.includes('insufficient_settlements'));
 });
 
-test('a single settlement never qualifies', () => {
-  const lc = report(batch('s1', PAYER_A, [['r1', R1], ['r2', R2]], [40], { activatedDay: 0 }));
-  assert.equal(rel(lc, 's1/r1').qualifies, false);
-  assert.ok(rel(lc, 's1/r1').reasons.includes('insufficient_settlements'));
-});
-
-test('affiliate receiver leg is excluded while the other leg of the batch stays', () => {
+test('scan-only: affiliate receiver leg is excluded while the other leg of the batch stays', () => {
   const evidence = batch('sx', PAYER_A, [['r1', R1], ['r2', AFFILIATE]], [7, 14, 21, 28, 35]);
   const excludeParties = new Set([AFFILIATE]);
   const evaluated = evaluateEvidence(evidence, { registry, excludeParties });
   assert.ok(evaluated.every((e) => !e.excluded));
   assert.deepEqual(evaluated[0].excludedLegs.map((l) => l.relationship), ['sx/r2']);
-  const lc = report(evidence, { excludeParties });
-  assert.deepEqual(lc.relationships.map((r) => r.relationship), ['sx/r1']);
-  assert.equal(rel(lc, 'sx/r1').qualifies, true);
-  assert.equal(lc.excludedRelationships.length, 1);
-  assert.equal(lc.excludedRelationships[0].exclusionReason, 'affiliate_receiver');
-  assert.equal(lc.milestone.excludedRelationships.byReason.affiliate_receiver, 1);
+  const lc = scanOnly(evidence, { excludeParties });
+  assert.deepEqual(lc.scanOnlyUnverified.relationships.map((r) => r.relationship), ['sx/r1']);
+  assert.equal(lc.scanOnlyUnverified.excludedRelationships[0].exclusionReason, 'affiliate_receiver');
 });
 
-test('affiliate payer excludes all of its legs and the settlement', () => {
-  const evidence = batch('sp', AFFILIATE, [['r1', R1], ['r2', R2]], [7, 14, 21, 28, 35]);
+test('scan-only: self payment and affiliate pairs on direct streams are excluded per leg', () => {
   const excludeParties = new Set([AFFILIATE]);
-  const evaluated = evaluateEvidence(evidence, { registry, excludeParties });
-  assert.ok(evaluated.every((e) => e.excluded));
-  const lc = report(evidence, { excludeParties });
-  assert.equal(lc.relationships.length, 0);
-  assert.deepEqual(lc.excludedRelationships.map((r) => r.exclusionReason), ['affiliate_payer', 'affiliate_payer']);
-  assert.equal(lc.milestone.excludedRelationships.total, 2);
-});
-
-test('self payment and affiliate pairs on direct streams are excluded per leg', () => {
-  const excludeParties = new Set([AFFILIATE]);
-  const lc = report([
+  const lc = scanOnly([
     ...direct('d-self', PAYER_A, PAYER_A, [7, 14, 21, 28, 35]),
     ...direct('d-aff', PAYER_A, AFFILIATE, [7, 14, 21, 28, 35]),
     ...direct('d-ok', PAYER_A, R1, [7, 14, 21, 28, 35]),
   ], { excludeParties });
-  assert.deepEqual(lc.relationships.map((r) => [r.relationship, r.kind, r.qualifies]), [['d-ok', 'direct', true]]);
-  const reasons = Object.fromEntries(lc.excludedRelationships.map((r) => [r.relationship, r.exclusionReason]));
+  assert.deepEqual(lc.scanOnlyUnverified.relationships.map((r) => [r.relationship, r.kind, r.qualifies]), [['d-ok', 'direct', true]]);
+  const reasons = Object.fromEntries(lc.scanOnlyUnverified.excludedRelationships.map((r) => [r.relationship, r.exclusionReason]));
   assert.deepEqual(reasons, { 'd-self': 'self_payment', 'd-aff': 'affiliate_receiver' });
 });
 
-test('observation window: only relationships active across the window qualify', () => {
-  const opts = { windowStart: at(30), windowEnd: at(60) };
-  const lc = report([
-    ...batch('w-full', PAYER_A, [['r1', R1]], [7, 14, 21, 28, 35, 42, 49, 56, 63]),
-    ...batch('w-late', PAYER_A, [['r1', R1]], [47, 54, 61, 68], { activatedDay: 40 }),
-    ...batch('w-early', PAYER_A, [['r1', R1]], [7, 14, 21, 28, 35, 42]),
-    ...batch('w-gap', PAYER_A, [['r1', R1]], [7, 14, 21, 28, 35, 56, 63]),
-  ], opts);
-  assert.equal(lc.milestone.mode, 'window');
-  assert.equal(rel(lc, 'w-full/r1').qualifies, true);
-  assert.deepEqual(rel(lc, 'w-late/r1').reasons, ['outside_window']);
-  assert.deepEqual(rel(lc, 'w-early/r1').reasons, ['outside_window']);
-  assert.ok(rel(lc, 'w-gap/r1').reasons.includes('gap'));
-  assert.deepEqual(lc.milestone.observationDays, { elapsed: 30, required: 30, complete: true });
-});
-
-test('observation window still running is reported incomplete', () => {
-  const lc = report(batch('w', PAYER_A, [['r1', R1]], [7, 14, 21]), {
-    windowStart: at(0), windowEnd: at(30), asOf: at(21),
-  });
-  assert.deepEqual(lc.milestone.observationDays, { elapsed: 21, required: 30, complete: false });
-  assert.equal(lc.milestone.qualifyingRecipientStreams.met, false);
-});
-
-test('per-app summary counts, attribution and milestone block', () => {
-  const lc = report([
+test('scan-only per-app summary keeps registry attribution and tag mismatch flags', () => {
+  const lc = scanOnly([
     ...batch('a1', PAYER_A, [['r1', R1], ['r2', R2]], [7, 14, 21, 28, 35], { integrator: 'app-a' }),
     ...batch('a2', PAYER_A, [['r1', R3]], [7, 14, 21, 28]),
     ...batch('b1', PAYER_B, [['r1', R1]], [7, 14, 21, 28, 35, 42], { integrator: 'app-a' }),
-    ...batch('u1', 'payer-u::1220abab', [['r1', R1]], [7, 14, 21, 28, 35], { integrator: 'app-u' }),
-  ], { targetApps: 2, targetStreams: 3 });
-  const byApp = Object.fromEntries(lc.perApp.map((a) => [a.app, a]));
+    ...batch('u1', PAYER_U, [['r1', R1]], [7, 14, 21, 28, 35], { integrator: 'app-u' }),
+  ]);
+  const byApp = Object.fromEntries(lc.scanOnlyUnverified.perApp.map((a) => [a.app, a]));
   assert.equal(byApp['app-a'].relationships, 3);
   assert.equal(byApp['app-a'].qualifyingRelationships, 2);
-  assert.equal(byApp['app-a'].maxActiveDays, 35);
-  assert.equal(byApp['app-a'].medianActiveDays, 35);
-  assert.equal(byApp['app-a'].settlementSuccessPct, 100);
   assert.deepEqual(byApp['app-a'].nonQualifying.map((n) => [n.relationship, n.reason]), [['a2/r1', 'too_short']]);
-  assert.equal(byApp['app-b'].qualifyingRelationships, 1);
-  assert.equal(byApp['app-b'].maxActiveDays, 42);
-  assert.equal(rel(lc, 'b1/r1').app, 'app-b');
-  assert.equal(rel(lc, 'b1/r1').tagMismatch, true);
+  assert.equal(srel(lc, 'b1/r1').app, 'app-b');
+  assert.equal(srel(lc, 'b1/r1').tagMismatch, true);
   assert.equal(byApp['app-u'].verified, false);
-  assert.equal(rel(lc, 'u1/r1').attributedBy, 'tag');
-
-  const m = lc.milestone;
-  assert.deepEqual(m.verifiedFeaturedApps.apps.sort(), ['app-a', 'app-b']);
-  assert.equal(m.verifiedFeaturedApps.count, 2);
-  assert.equal(m.verifiedFeaturedApps.met, true);
-  assert.deepEqual(m.verifiedFeaturedApps.unverifiedAppsWithQualifyingStream, ['app-u']);
-  assert.equal(m.qualifyingRecipientStreams.count, 4);
-  assert.equal(m.qualifyingRecipientStreams.verified, 3);
-  assert.equal(m.qualifyingRecipientStreams.met, true);
-  assert.equal(m.settlementSuccessPct, 100);
-
-  const table = formatLifecycleTable(lc);
-  assert.match(table, /App\s+\| Qualifying streams \| Total relationships \| Days active \(max\)/);
-  assert.match(table, /App A\s+\| 2\s+\| 3\s+\| 35/);
+  assert.equal(srel(lc, 'u1/r1').attributedBy, 'tag');
+  assert.match(lc.scanOnlyUnverified.label, /UNVERIFIED/);
 });
 
-test('attributionOf extracts per-leg detail from a SettleBatch exercise', () => {
-  const found = attributionOf({
-    choice: 'SettlementFactory_SettleBatch',
-    choice_argument: {
-      extraArgs: { meta: { values: {
-        'cantonstreams.dev/ref': 'sid-1:cycle-3',
-        'cantonstreams.dev/stream-id': 'sid-1',
-        'cantonstreams.dev/period': '3',
-        'cantonstreams.dev/legs': 'r1,r2',
-        'cantonstreams.dev/app': 'streams-operator',
-        'cantonstreams.dev/integrator': 'app-a',
-        'cantonstreams.dev/settled-at': at(21),
-      } } },
-      transferLegs: [
-        { transferLegId: { text: 'r1' }, sender: { owner: PAYER_A }, receiver: { owner: R1 }, amount: '1.5' },
-        { transferLegId: 'r2', sender: { owner: PAYER_A }, receiver: { owner: AFFILIATE }, amount: '2.5' },
-      ],
-    },
+test('without LIFECYCLE_FILE the milestone is unverified and never met', () => {
+  const lc = scanOnly(batch('a1', PAYER_A, [['r1', R1]], [7, 14, 21, 28, 35, 42, 49, 56, 63]), {
+    windowStart: at(30), targetApps: 1, targetStreams: 1, collection: COMPLETE,
   });
-  assert.deepEqual(found.relationships, ['sid-1/r1', 'sid-1/r2']);
-  assert.deepEqual(found.legs.map((l) => [l.legId, l.receiver, l.amount]), [['r1', R1, 1.5], ['r2', AFFILIATE, 2.5]]);
-  assert.equal(found.integratorMeta, 'app-a');
-  assert.equal(found.amount, 4);
+  const m = lc.milestone;
+  assert.equal(m.status, 'unverified');
+  assert.equal(m.reason, 'lifecycle_file_required');
+  assert.equal(m.qualifyingStreams.met, false);
+  assert.equal(m.verifiedFeaturedApps.met, false);
+  assert.equal(m.qualifyingStreams.count, 0);
+  assert.ok(lc.scanOnlyUnverified.relationships.length > 0);
+  assert.equal(scanOnly([]).milestone.reason, 'window_start_required');
+});
+
+const weekly = (start, count, skip = []) =>
+  Array.from({ length: count }, (_, i) => [start + 7 * (i + 1), i + 1]).filter(([, k]) => !skip.includes(k));
+
+function lcStream(streamId, payer, legs, { start = 0, activated = start, settled = weekly(start, 9), extra = [], scheduledPeriods = null } = {}) {
+  const events = [
+    { type: 'created', at: at(start), updateId: `c-${streamId}` },
+    { type: 'funded', at: at(start), updateId: `f-${streamId}`, amount: '100', fundingSequence: 1, settlementDeadline: at(start + 90) },
+    ...legs.map(([, receiver]) => ({ type: 'recipient_authorized', at: at(start), updateId: `ra-${streamId}-${receiver}`, receiver })),
+    { type: 'activated', at: at(activated), updateId: `a-${streamId}` },
+    ...settled.map(([d, k, more = {}]) => ({
+      type: 'settled', at: at(d), updateId: `upd-${streamId}-${k}`, sequence: k, settlementId: `upd-${streamId}-${k}`,
+      settledAt: at(d), grossAmount: String(legs.length), exhausted: false, ...more,
+    })),
+    ...extra,
+  ].sort((x, y) => Date.parse(x.at) - Date.parse(y.at));
+  return {
+    streamId, payer, instrument: { admin: 'registry-admin::1220abcd', id: 'Amulet' },
+    periodSeconds: 7 * 86400, startTime: at(start), endTime: null, scheduledPeriods,
+    legs: legs.map(([legId, receiver]) => ({ legId, receiver, amountPerPeriod: '1' })),
+    status: 'DistributionActive', events,
+  };
+}
+
+const scanFor = (stream, { drop = [] } = {}) => stream.events
+  .filter((e) => e.type === 'settled' && !drop.includes(e.sequence))
+  .map((e) => settleRow(stream.streamId, stream.payer, stream.legs.map((l) => [l.legId, l.receiver]), e.sequence, e.at, e.settlementId));
+
+const lifecycleDoc = (streams, coverage = {}) => ({
+  version: 1, generatedAt: at(70), operator: 'operator::1220f00d',
+  coverage: { fromOffset: '0', toOffset: '999', toRecordTime: at(70), complete: true, ...coverage },
+  streams,
+});
+
+function milestoneReport(streams, scan, opts = {}) {
+  return buildLifecycleReport(scan, {
+    registry, registryApps, appNames, featuredApps,
+    lifecycle: lifecycleDoc(streams, opts.coverage),
+    windowStart: at(30), since: at(0), until: at(70),
+    collection: COMPLETE, targetApps: 1, targetStreams: 1,
+    ...opts,
+  });
+}
+const mrel = (lc, id) => [...lc.relationships, ...lc.excludedRelationships].find((r) => r.relationship === id);
+
+test('A and B pass for a featured app stream active and settled on schedule across the window', () => {
+  const s = lcStream('ok', PAYER_A, [['r1', R1], ['r2', R2]]);
+  const lc = milestoneReport([s], scanFor(s));
+  const r = mrel(lc, 'ok/r1');
+  assert.equal(r.activeThroughoutWindow.status, 'pass');
+  assert.equal(r.scheduledSettlementsSucceeded.status, 'pass');
+  assert.deepEqual(r.scheduledSettlementsSucceeded.dueSequences, [5, 6, 7, 8]);
+  assert.equal(r.scheduledSettlementsSucceeded.settledOnTime, 4);
+  assert.equal(r.qualifies, true);
+  const m = lc.milestone;
+  assert.equal(m.status, 'passed');
+  assert.deepEqual(m.window, { start: at(30), end: at(60) });
+  assert.deepEqual(m.verifiedFeaturedApps, { count: 1, target: 1, met: true, apps: ['app-a'] });
+  assert.deepEqual(m.qualifyingStreams, { count: 2, target: 1, met: true });
+  assert.equal(m.collection.complete, true);
+  assert.equal(m.lifecycleCoverage.complete, true);
+  assert.match(formatLifecycleTable(lc), /Milestone status: PASSED/);
+});
+
+test('A fails for a stream activated 3 days after windowStart', () => {
+  const s = lcStream('late-start', PAYER_A, [['r1', R1]], { start: 33, settled: weekly(33, 4) });
+  const r = mrel(milestoneReport([s], scanFor(s)), 'late-start/r1');
+  assert.equal(r.activeThroughoutWindow.status, 'fail');
+  assert.deepEqual(r.activeThroughoutWindow.reasons, ['not_active_at_window_start']);
+  assert.equal(r.activeThroughoutWindow.activatedInWindowAt, at(33));
+  assert.equal(r.scheduledSettlementsSucceeded.status, 'pass');
+  assert.equal(r.qualifies, false);
+});
+
+test('A fails for a stream cancelled 2 days before windowEnd; reported as B-only', () => {
+  const s = lcStream('cx', PAYER_A, [['r1', R1]], {
+    settled: weekly(0, 8), extra: [{ type: 'cancelled', at: at(58), updateId: 'cancel-cx' }],
+  });
+  const lc = milestoneReport([s], scanFor(s));
+  const r = mrel(lc, 'cx/r1');
+  assert.deepEqual(r.activeThroughoutWindow.reasons, ['closed_in_window:cancelled']);
+  assert.equal(r.activeThroughoutWindow.interval.closedAt, at(58));
+  assert.equal(r.scheduledSettlementsSucceeded.status, 'pass');
+  assert.equal(lc.milestone.qualifyingStreams.count, 0);
+  assert.equal(lc.milestone.scheduledSettlementsSucceeded.settlementsOnly, 1);
+  assert.equal(lc.milestone.activeThroughoutWindow.count, 0);
+  assert.equal(lc.milestone.status, 'not_met');
+});
+
+test('A fails on pause/resume and on funding exhaustion inside the window', () => {
+  const paused = lcStream('pz', PAYER_A, [['r1', R1]], {
+    extra: [{ type: 'paused', at: at(45), updateId: 'p' }, { type: 'resumed', at: at(45.5), updateId: 'r' }],
+  });
+  const exhausted = lcStream('ex', PAYER_A, [['r1', R1]], {
+    settled: weekly(0, 9).map(([d, k]) => (k === 6 ? [d, k, { exhausted: true }] : [d, k])),
+    extra: [
+      { type: 'funded', at: at(42.5), updateId: 'f2', amount: '10', fundingSequence: 2 },
+      { type: 'activated', at: at(42.6), updateId: 'a2' },
+    ],
+  });
+  const lc = milestoneReport([paused, exhausted], [...scanFor(paused), ...scanFor(exhausted)]);
+  assert.deepEqual(mrel(lc, 'pz/r1').activeThroughoutWindow.reasons, ['paused_in_window']);
+  assert.deepEqual(mrel(lc, 'ex/r1').activeThroughoutWindow.reasons, ['funding_exhausted_in_window']);
+});
+
+test('A is pending, not passed, while the lifecycle export has not reached windowEnd', () => {
+  const s = lcStream('open', PAYER_A, [['r1', R1]], { settled: weekly(0, 7) });
+  const lc = milestoneReport([s], scanFor(s), { coverage: { toRecordTime: at(50) } });
+  const r = mrel(lc, 'open/r1');
+  assert.equal(r.activeThroughoutWindow.status, 'pending');
+  assert.deepEqual(r.activeThroughoutWindow.reasons, ['window_not_elapsed']);
+  assert.equal(r.scheduledSettlementsSucceeded.status, 'pending');
+  assert.deepEqual(r.scheduledSettlementsSucceeded.pendingSequences, [8]);
+  assert.equal(lc.milestone.status, 'incomplete');
+  assert.ok(lc.milestone.incompleteReasons.includes('window_not_elapsed'));
+  assert.ok(lc.milestone.incompleteReasons.includes('relationships_pending'));
+  assert.equal(lc.milestone.qualifyingStreams.met, false);
+});
+
+test('B fails on one missing due settlement and on a late one', () => {
+  const missing = lcStream('miss', PAYER_A, [['r1', R1]], { settled: weekly(0, 9, [6]) });
+  const late = lcStream('late', PAYER_A, [['r1', R1]], {
+    settled: weekly(0, 9).map(([d, k]) => (k === 6 ? [d + 2, k] : [d, k])),
+  });
+  const lc = milestoneReport([missing, late], [...scanFor(missing), ...scanFor(late)]);
+  const m = mrel(lc, 'miss/r1').scheduledSettlementsSucceeded;
+  assert.equal(m.status, 'fail');
+  assert.deepEqual(m.reasons, ['missing_settlement:6']);
+  assert.equal(m.due, 4);
+  assert.equal(m.missing, 1);
+  assert.deepEqual(m.missingSequences, [6]);
+  assert.equal(mrel(lc, 'miss/r1').activeThroughoutWindow.status, 'pass');
+  const l = mrel(lc, 'late/r1').scheduledSettlementsSucceeded;
+  assert.deepEqual(l.reasons, ['late_settlement:6']);
+  assert.equal(l.settledOnTime, 3);
+  assert.equal(l.late, 1);
+  assert.equal(lc.milestone.activeThroughoutWindow.activeOnly, 2);
+});
+
+test('B treats a settlement inside the grace period as on time', () => {
+  const s = lcStream('grace', PAYER_A, [['r1', R1]], {
+    settled: weekly(0, 9).map(([d, k]) => (k === 6 ? [d + 0.9, k] : [d, k])),
+  });
+  assert.equal(mrel(milestoneReport([s], scanFor(s)), 'grace/r1').scheduledSettlementsSucceeded.status, 'pass');
+});
+
+test('B fails as uncorroborated when a lifecycle settlement has no matching Scan evidence', () => {
+  const noScan = lcStream('ns', PAYER_A, [['r1', R1]]);
+  const wrongId = lcStream('wid', PAYER_A, [['r1', R1]]);
+  const wrongLeg = lcStream('wl', PAYER_A, [['r1', R1]]);
+  const scan = [
+    ...scanFor(noScan, { drop: [7] }),
+    ...scanFor(wrongId).map((row) => (row.sequence === 5 ? { ...row, updateId: 'upd-other' } : row)),
+    ...scanFor(wrongLeg).map((row) => (row.sequence === 8 ? settleRow('wl', PAYER_A, [['r9', R1]], 8, row.recordTime, row.updateId) : row)),
+  ];
+  const lc = milestoneReport([noScan, wrongId, wrongLeg], scan);
+  assert.deepEqual(mrel(lc, 'ns/r1').scheduledSettlementsSucceeded.reasons, ['uncorroborated_settlement:7']);
+  assert.deepEqual(mrel(lc, 'wid/r1').scheduledSettlementsSucceeded.reasons, ['uncorroborated_settlement:5']);
+  assert.deepEqual(mrel(lc, 'wl/r1').scheduledSettlementsSucceeded.uncorroboratedSequences, [8]);
+  assert.equal(lc.milestone.qualifyingStreams.count, 0);
+});
+
+test('B fails when no settlement falls due inside the window', () => {
+  const s = lcStream('short', PAYER_A, [['r1', R1]], { scheduledPeriods: 3, settled: weekly(0, 3) });
+  const r = mrel(milestoneReport([s], scanFor(s)), 'short/r1');
+  assert.deepEqual(r.scheduledSettlementsSucceeded.reasons, ['no_due_settlements_in_window']);
+  assert.equal(r.scheduledSettlementsSucceeded.due, 0);
+});
+
+test('only verified featured app relationships count; the rest is ecosystem adoption', () => {
+  const fa = lcStream('fa', PAYER_A, [['r1', R1]]);
+  const notFeatured = lcStream('nf', PAYER_C, [['r1', R2]]);
+  const unregistered = lcStream('ur', PAYER_U, [['r1', R3]]);
+  const scan = [...scanFor(fa), ...scanFor(notFeatured), ...scanFor(unregistered).map((r) => ({ ...r, integratorMeta: 'app-u' }))];
+  const lc = milestoneReport([fa, notFeatured, unregistered], scan, { targetApps: 2, targetStreams: 2 });
+  const m = lc.milestone;
+  assert.equal(mrel(lc, 'nf/r1').qualifies, true);
+  assert.equal(mrel(lc, 'nf/r1').eligibility, 'registered_not_featured');
+  assert.equal(mrel(lc, 'ur/r1').eligibility, 'unregistered_payer');
+  assert.deepEqual(m.qualifyingStreams, { count: 1, target: 2, met: false });
+  assert.deepEqual(m.verifiedFeaturedApps.apps, ['app-a']);
+  assert.equal(m.ecosystemAdoption.qualifying, 2);
+  assert.deepEqual(m.ecosystemAdoption.byEligibility, { registered_not_featured: 1, unregistered_payer: 1 });
+  assert.deepEqual(m.ecosystemAdoption.apps, ['app-c', 'app-u']);
+  assert.equal(m.status, 'not_met');
+  const byApp = Object.fromEntries(lc.perApp.map((a) => [a.app, a]));
+  assert.equal(byApp['app-a'].featuredApp, true);
+  assert.equal(byApp['app-c'].featuredApp, false);
+});
+
+test('affiliate legs in the lifecycle file are excluded from the milestone', () => {
+  const s = lcStream('aff', PAYER_A, [['r1', R1], ['r2', AFFILIATE]]);
+  const lc = milestoneReport([s], scanFor(s), { excludeParties: new Set([AFFILIATE]) });
+  assert.deepEqual(lc.relationships.map((r) => r.relationship), ['aff/r1']);
+  assert.equal(lc.milestone.excludedRelationships.byReason.affiliate_receiver, 1);
+  assert.equal(lc.milestone.qualifyingStreams.count, 1);
+});
+
+const sidesAlloc = (side, authorizer, otherside, meta) => ({
+  event_type: 'exercised_event',
+  choice: 'AllocationFactory_Allocate',
+  contract_id: 'factory-cid',
+  choice_argument: {
+    settlement: { executors: ['operator::1220f00d'], id: 'fund-1', meta: { values: { 'cantonstreams.dev/stream-id': 'sid-1' } } },
+    allocation: {
+      authorizer: { owner: authorizer },
+      transferLegSides: [{ transferLegId: 'r1', side, otherside: { owner: otherside }, amount: '7.0' }],
+      meta: { values: {} },
+    },
+    extraArgs: { meta: { values: meta } },
+  },
+  exercise_result: { output: { tag: 'AllocationInstructionResult_Completed', value: { allocationCid: `alloc-${side}` } } },
+});
+const transferEx = (tag, value) => ({
+  event_type: 'exercised_event',
+  choice: 'TransferFactory_Transfer',
+  contract_id: 'transfer-factory-cid',
+  choice_argument: {
+    transfer: { sender: PAYER_A, receiver: R1, amount: '5', meta: { values: { 'cantonstreams.dev/ref': 'd1:cycle-1' } } },
+  },
+  exercise_result: { output: { tag, value } },
+});
+const tx = (updateId, day, events, migration = 1) => ({
+  update_id: updateId, record_time: at(day), migration_id: migration,
+  events_by_id: Object.fromEntries(events.map((e, i) => [`#${updateId}:${i}`, e])),
+});
+
+test('funding, authorization, pending and cancel events are classified and never count as payments', () => {
+  const funding = attributionOf(sidesAlloc('SenderSide', PAYER_A, R1, { 'cantonstreams.dev/stream-id': 'sid-1', 'cantonstreams.dev/funding-id': 'f1' }));
+  assert.equal(funding.kind, 'allocation_created');
+  assert.equal(funding.countsAsPayment, false);
+  assert.equal(funding.sender, PAYER_A);
+  const auth = attributionOf(sidesAlloc('ReceiverSide', R1, PAYER_A, { 'cantonstreams.dev/stream-id': 'sid-1', 'cantonstreams.dev/recipient-authorization-id': 'a1' }));
+  assert.equal(auth.kind, 'recipient_authorization');
+  assert.equal(auth.countsAsPayment, false);
+  assert.equal(auth.receiver, R1);
+  const v1 = attributionOf({
+    create_arguments: { allocation: { settlement: { settlementRef: { id: 's:cycle-1' } }, transferLeg: { sender: PAYER_A, receiver: R1, amount: '1' } } },
+    contract_id: 'v1-alloc',
+  });
+  assert.deepEqual([v1.kind, v1.countsAsPayment], ['allocation_created', false]);
+  assert.deepEqual(
+    ['_Completed', '_Pending', '_Failed', ''].map((t) => {
+      const f = attributionOf(transferEx(t && `TransferInstructionResult${t}`, { transferInstructionCid: 'ti-1' }));
+      return [f.kind, f.countsAsPayment];
+    }),
+    [
+      ['direct_transfer_completed', true],
+      ['pending_transfer_instruction', false],
+      ['transfer_failed', false],
+      ['transfer_result_unknown', false],
+    ],
+  );
+
+  const known = new Map();
+  const fundTx = evidenceFromTransaction(tx('u-fund', 31, [
+    sidesAlloc('SenderSide', PAYER_A, R1, { 'cantonstreams.dev/stream-id': 'sid-1' }),
+    sidesAlloc('ReceiverSide', R1, PAYER_A, { 'cantonstreams.dev/stream-id': 'sid-1' }),
+  ]), known);
+  const pendingTx = evidenceFromTransaction(tx('u-pend', 32, [transferEx('TransferInstructionResult_Pending', { transferInstructionCid: 'ti-1' })]), known);
+  const cancelTx = evidenceFromTransaction(tx('u-cancel', 33, [{ event_type: 'exercised_event', choice: 'Allocation_Cancel', contract_id: 'alloc-SenderSide' }]), known);
+  const acceptTx = evidenceFromTransaction(tx('u-acc', 34, [{ event_type: 'exercised_event', choice: 'TransferInstruction_Accept', contract_id: 'ti-1' }]), known);
+  assert.deepEqual(cancelTx.map((e) => [e.kind, e.countsAsPayment, e.streamId]), [['allocation_cancelled', false, 'sid-1']]);
+  assert.deepEqual(acceptTx.map((e) => [e.kind, e.countsAsPayment, e.ref, e.linkedUpdateId]), [['transfer_instruction_accepted', true, 'd1:cycle-1', 'u-pend']]);
+
+  const lc = buildLifecycleReport([...fundTx, ...pendingTx, ...cancelTx], { registry, featuredApps });
+  assert.equal(lc.payments.length, 0);
+  assert.equal(lc.scanOnlyUnverified.relationships.length, 0);
+  assert.equal(lc.eventKinds.allocation_created.count, 1);
+  assert.equal(lc.eventKinds.recipient_authorization.count, 1);
+  assert.equal(lc.eventKinds.pending_transfer_instruction.count, 1);
+  assert.equal(lc.eventKinds.allocation_cancelled.count, 1);
+  assert.equal(lc.eventKinds.settle_batch.countsAsPayment, true);
+  const withAccept = buildLifecycleReport([...fundTx, ...pendingTx, ...acceptTx], { registry, featuredApps });
+  assert.deepEqual(withAccept.payments.map((p) => p.kind), ['transfer_instruction_accepted']);
+});
+
+test('legacy state rows without a kind: SettleBatch rows count, others do not', () => {
+  const legacy = [
+    { ...settleRow('lg', PAYER_A, [['r1', R1]], 1, at(7)), kind: undefined, countsAsPayment: undefined },
+    { ref: 'lg2:cycle-1', sender: PAYER_A, receiver: R1, amount: 1, recordTime: at(8), updateId: 'legacy-alloc' },
+  ];
+  const lc = buildLifecycleReport(legacy, { registry });
+  assert.deepEqual(lc.payments.map((p) => p.kind), ['settle_batch']);
+  assert.equal(lc.eventKinds.unclassified.count, 1);
+});
+
+const settleEvent = (streamId, seq, legs = [['r1', R1]]) => ({
+  event_type: 'exercised_event',
+  choice: 'SettlementFactory_SettleBatch',
+  contract_id: 'settlement-factory-cid',
+  choice_argument: {
+    extraArgs: { meta: { values: {
+      'cantonstreams.dev/ref': `${streamId}:cycle-${seq}`,
+      'cantonstreams.dev/stream-id': streamId,
+      'cantonstreams.dev/settlement-sequence': String(seq),
+      'cantonstreams.dev/legs': legs.map(([l]) => l).join(','),
+    } } },
+    transferLegs: legs.map(([legId, receiver]) => ({ transferLegId: legId, sender: { owner: PAYER_A }, receiver: { owner: receiver }, amount: '1' })),
+  },
+});
+
+function fakeScan(txs, pageSize = 2) {
+  const ordered = [...txs].sort((a, b) => a.migration_id - b.migration_id || Date.parse(a.record_time) - Date.parse(b.record_time));
+  return async (after) => ({
+    transactions: ordered
+      .filter((t) => t.migration_id > after.after_migration_id
+        || (t.migration_id === after.after_migration_id && Date.parse(t.record_time) > Date.parse(after.after_record_time)))
+      .slice(0, pageSize),
+  });
+}
+
+test('collection spanning a migration boundary scans the earlier migration first, then the later one', async () => {
+  const fetchPage = fakeScan([
+    tx('m3-a', 5, [settleEvent('mig', 1)], 3),
+    tx('m3-b', 20, [settleEvent('mig', 2)], 3),
+    tx('m3-c', 40, [settleEvent('mig', 3)], 3),
+    tx('m4-a', 45, [settleEvent('mig', 4)], 4),
+    tx('m4-b', 50, [settleEvent('mig', 5)], 4),
+    tx('m4-c', 75, [settleEvent('mig', 6)], 4),
+  ]);
+  const earliest = await detectStartMigration(fetchPage, at(10));
+  assert.equal(earliest, 3);
+  const state = {
+    cursor: { after_record_time: at(10), after_migration_id: earliest }, scanned: 0, evidence: [],
+    collection: { coveredFrom: at(10), startMigrationId: earliest, earliestMigrationId: earliest, pages: 0, migrationIds: [] },
+  };
+  await collectUpdates({ fetchPage, state, since: at(10), until: at(70) });
+  assert.deepEqual(state.evidence.map((e) => e.updateId), ['m3-b', 'm3-c', 'm4-a', 'm4-b']);
+  assert.deepEqual(state.collection.migrationIds, [3, 4]);
+  assert.equal(state.collection.stoppedReason, 'passed_until');
+  const lc = buildLifecycleReport(state.evidence, { since: at(10), until: at(70), collection: state.collection });
+  assert.equal(lc.milestone.collection.complete, true);
+  assert.equal(lc.milestone.collection.coveredTo, at(70));
+
+  const skipped = {
+    cursor: { after_record_time: at(10), after_migration_id: 4 }, scanned: 0, evidence: [],
+    collection: { coveredFrom: at(10), startMigrationId: 4, earliestMigrationId: earliest, pages: 0, migrationIds: [] },
+  };
+  await collectUpdates({ fetchPage, state: skipped, since: at(10), until: at(70) });
+  const lc2 = buildLifecycleReport(skipped.evidence, { since: at(10), until: at(70), collection: skipped.collection });
+  assert.deepEqual(lc2.milestone.collection.incompleteReasons, ['earlier_migration_not_scanned']);
+});
+
+test('a page-capped collection makes the milestone incomplete even when every relationship passes', async () => {
+  const s = lcStream('cap', PAYER_A, [['r1', R1]]);
+  const txs = s.events.filter((e) => e.type === 'settled').map((e) => tx(e.settlementId, (Date.parse(e.at) - T0) / DAY, [settleEvent('cap', e.sequence)]));
+  const state = {
+    cursor: { after_record_time: at(0), after_migration_id: 1 }, scanned: 0, evidence: [],
+    collection: { coveredFrom: at(0), startMigrationId: 1, earliestMigrationId: 1, pages: 0, migrationIds: [] },
+  };
+  await collectUpdates({ fetchPage: fakeScan(txs, 3), state, since: at(0), until: at(70), maxPages: 1 });
+  assert.equal(state.collection.stoppedReason, 'page_cap');
+  const capped = milestoneReport([s], scanFor(s), { collection: state.collection });
+  assert.equal(capped.milestone.status, 'incomplete');
+  assert.ok(capped.milestone.collection.incompleteReasons.includes('stopped:page_cap'));
+  assert.ok(capped.milestone.incompleteReasons.includes('scan_collection_incomplete'));
+  assert.equal(capped.milestone.qualifyingStreams.met, false);
+
+  await collectUpdates({ fetchPage: fakeScan(txs, 3), state, since: at(0), until: at(70) });
+  assert.equal(state.collection.stoppedReason, 'end_of_data');
+  assert.equal(state.evidence.length, 9);
+  const resumed = milestoneReport([s], state.evidence, { collection: state.collection });
+  assert.equal(resumed.milestone.collection.complete, true);
+  assert.equal(resumed.milestone.status, 'passed');
+  const shortUntil = milestoneReport([s], scanFor(s), { collection: { ...COMPLETE, until: at(55) } });
+  assert.ok(shortUntil.milestone.collection.incompleteReasons.includes('ends_before_required_end'));
+  assert.equal(shortUntil.milestone.status, 'incomplete');
+  const lateStart = milestoneReport([s], scanFor(s), { collection: { ...COMPLETE, coveredFrom: at(31) } });
+  assert.ok(lateStart.milestone.collection.incompleteReasons.includes('starts_after_required_start'));
+  assert.equal(lateStart.milestone.status, 'incomplete');
+  const lifecyclePartial = milestoneReport([s], scanFor(s), { coverage: { complete: false } });
+  assert.deepEqual(lifecyclePartial.milestone.incompleteReasons, ['lifecycle_coverage_incomplete']);
+});
+
+test('duplicate update ids are deduplicated and conflicting sequences are flagged, first counted', () => {
+  const s = lcStream('dup', PAYER_A, [['r1', R1]]);
+  const rows = scanFor(s);
+  const k6 = rows.find((r) => r.sequence === 6);
+  const rival = { ...k6, updateId: 'upd-dup-6-rival', recordTime: at(42.2) };
+  const lc = milestoneReport([s], [...rows, k6, rival]);
+  assert.equal(lc.evidenceFilter.duplicates, 1);
+  assert.equal(lc.evidenceFilter.conflicting, 1);
+  assert.deepEqual(lc.milestone.conflicts, [{
+    source: 'scan', streamId: 'dup', sequence: 6,
+    counted: { updateId: 'upd-dup-6', recordTime: at(42) },
+    ignored: [{ updateId: 'upd-dup-6-rival', recordTime: at(42.2) }],
+  }]);
+  assert.equal(lc.payments.filter((p) => p.streamId === 'dup' && p.sequence === 6).length, 1);
+  assert.equal(mrel(lc, 'dup/r1').qualifies, true);
+
+  const earlierRival = { ...k6, updateId: 'upd-dup-6-rival', recordTime: at(41.9) };
+  const lc2 = milestoneReport([s], [...rows, earlierRival]);
+  assert.deepEqual(mrel(lc2, 'dup/r1').scheduledSettlementsSucceeded.reasons, ['uncorroborated_settlement:6']);
+
+  const twice = lcStream('dup2', PAYER_A, [['r1', R1]], {
+    extra: [{ type: 'settled', at: at(35.5), updateId: 'x', sequence: 5, settlementId: 'upd-dup2-5-again', exhausted: false }],
+  });
+  const lc3 = milestoneReport([twice], scanFor(twice));
+  assert.ok(lc3.milestone.conflicts.some((c) => c.source === 'lifecycle' && c.sequence === 5));
+});
+
+test('persisted evidence outside SINCE/UNTIL and the window is filtered before reporting', () => {
+  const s = lcStream('win', PAYER_A, [['r1', R1]]);
+  const rows = scanFor(s);
+  const lc = milestoneReport([s], rows);
+  assert.equal(lc.evidenceFilter.from, at(30));
+  assert.equal(lc.evidenceFilter.to, at(61));
+  assert.equal(lc.evidenceFilter.outOfRange, 5);
+  assert.deepEqual(lc.payments.map((p) => p.sequence), [5, 6, 7, 8]);
+  assert.equal(srel(lc, 'win/r1').settlements, 4);
+
+  const movedOut = rows.map((r) => (r.sequence === 5 ? { ...r, recordTime: at(29) } : r));
+  const lc2 = milestoneReport([s], movedOut);
+  assert.deepEqual(mrel(lc2, 'win/r1').scheduledSettlementsSucceeded.reasons, ['uncorroborated_settlement:5']);
+
+  const lc3 = milestoneReport([s], rows, { until: at(50) });
+  assert.equal(lc3.evidenceFilter.to, at(50));
+  assert.deepEqual(lc3.payments.map((p) => p.sequence), [5, 6, 7]);
 });

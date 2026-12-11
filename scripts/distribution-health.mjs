@@ -102,6 +102,23 @@ export function alertsToSend(alerts, previous, now, repeatSeconds) {
   return { fingerprint, send: alerts.length > 0 ? changed || stale : changed && Boolean(previous?.fingerprint) };
 }
 
+export function nextAlertState(previous, { fingerprint, send, delivered, now }) {
+  if (send && !delivered) {
+    return {
+      fingerprint: previous?.fingerprint ?? '',
+      sentAt: previous?.sentAt,
+      pending: fingerprint,
+      failedAttempts: (previous?.failedAttempts ?? 0) + 1,
+      checkedAt: now.toISOString(),
+    };
+  }
+  return {
+    fingerprint,
+    sentAt: send ? now.toISOString() : previous?.sentAt,
+    checkedAt: now.toISOString(),
+  };
+}
+
 function readJson(file) {
   return file && existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined;
 }
@@ -164,19 +181,27 @@ async function main() {
   const previous = readJson(stateFile);
   const { fingerprint, send } = alertsToSend(alerts, previous, now, seconds('ALERT_REPEAT_SECONDS', 3600));
   const webhook = env('ALERT_WEBHOOK_URL');
+  let delivered = !webhook;
   if (send && webhook) {
     const label = env('ALERT_LABEL', 'Payment Streams');
     const text = alerts.length
       ? `${label}: ${alerts.length} problem(s)\n${alerts.map((a) => `- ${a.check}${a.streamId ? ` ${a.streamId}` : ''}: ${a.detail}`).join('\n')}`
       : `${label}: all batch streams healthy again`;
     try {
-      const res = await fetch(webhook, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
-      if (!res.ok) console.error(`alert webhook answered HTTP ${res.status}`);
+      const res = await fetch(webhook, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      delivered = res.ok;
+      if (!res.ok) console.error(`alert webhook answered HTTP ${res.status}; will retry`);
     } catch (err) {
-      console.error(`alert webhook failed: ${err.message}`);
+      console.error(`alert webhook failed: ${err.message}; will retry`);
     }
   }
-  writeJson(stateFile, { fingerprint, sentAt: send ? now.toISOString() : previous?.sentAt, checkedAt: now.toISOString() });
+  writeJson(stateFile, nextAlertState(previous, { fingerprint, send: send && Boolean(webhook), delivered, now }));
+  if (send && webhook && !delivered) process.exit(3);
   process.exit(alerts.length ? 1 : 0);
 }
 

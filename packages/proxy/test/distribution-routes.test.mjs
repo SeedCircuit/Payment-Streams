@@ -154,6 +154,10 @@ function handleLedger(req, res, body) {
     if (ledger.allocations.has(body.contractId) || fate === 'live') return json(res, 200, { created: {} });
     return json(res, 404, { code: 'NOT_FOUND' });
   }
+  if (req.url === '/v2/updates/update-by-id') {
+    const update = [...ledger.updates.values()].find((candidate) => candidate.update?.Transaction?.value?.updateId === body.updateId);
+    return update ? json(res, 200, update) : json(res, 404, { code: 'NOT_FOUND' });
+  }
   if (req.url === '/v2/updates/update-by-offset') {
     const update = ledger.updates.get(String(body.offset));
     return update ? json(res, 200, update) : json(res, 404, { code: 'NOT_FOUND' });
@@ -185,6 +189,7 @@ const jwksPath = join(workdir, 'jwks.json');
 writeFileSync(jwksPath, JSON.stringify({ keys: [{ ...(await jose.exportJWK(publicKey)), kid: 'k1', alg: 'RS256', use: 'sig' }] }));
 
 let proxy;
+let proxyEnv;
 let base;
 let output = '';
 
@@ -193,26 +198,27 @@ before(async () => {
   const ledgerUrl = `http://127.0.0.1:${stub.address().port}`;
   const port = await freePort();
   base = `http://127.0.0.1:${port}`;
+  proxyEnv = {
+    PATH: process.env.PATH,
+    PROXY_PORT: String(port),
+    PROXY_BIND_HOST: '127.0.0.1',
+    PROXY_AUTH_MODE: 'jwt',
+    PROXY_JWT_ISSUER: ISSUER,
+    PROXY_JWT_AUDIENCE: AUDIENCE,
+    PROXY_JWT_JWKS_FILE: jwksPath,
+    PROXY_SERVICE_TOKEN: SERVICE_TOKEN,
+    PROXY_ESCROW_OPERATOR: OPERATOR,
+    PROXY_DISTRIBUTION_OPERATOR: OPERATOR,
+    PROXY_DISTRIBUTION_MAX_PENDING_PER_PAYER: '2',
+    PROXY_DISTRIBUTION_DAILY_CREATE_LIMIT: '5',
+    PROXY_DISTRIBUTION_STATE_FILE: join(workdir, 'distribution-state.json'),
+    PROXY_RATE_LIMIT_DISABLE: 'true',
+    CANTON_JSON_API_URL: ledgerUrl,
+    REGISTRY_API_URL: ledgerUrl,
+    CC_ADMIN_PARTY: CC_ADMIN,
+  };
   proxy = spawn(process.execPath, [fileURLToPath(new URL('../dist/index.js', import.meta.url))], {
-    env: {
-      PATH: process.env.PATH,
-      PROXY_PORT: String(port),
-      PROXY_BIND_HOST: '127.0.0.1',
-      PROXY_AUTH_MODE: 'jwt',
-      PROXY_JWT_ISSUER: ISSUER,
-      PROXY_JWT_AUDIENCE: AUDIENCE,
-      PROXY_JWT_JWKS_FILE: jwksPath,
-      PROXY_SERVICE_TOKEN: SERVICE_TOKEN,
-      PROXY_ESCROW_OPERATOR: OPERATOR,
-      PROXY_DISTRIBUTION_OPERATOR: OPERATOR,
-      PROXY_DISTRIBUTION_MAX_PENDING_PER_PAYER: '2',
-      PROXY_DISTRIBUTION_DAILY_CREATE_LIMIT: '5',
-      PROXY_DISTRIBUTION_STATE_FILE: join(workdir, 'distribution-state.json'),
-      PROXY_RATE_LIMIT_DISABLE: 'true',
-      CANTON_JSON_API_URL: ledgerUrl,
-      REGISTRY_API_URL: ledgerUrl,
-      CC_ADMIN_PARTY: CC_ADMIN,
-    },
+    env: proxyEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   proxy.stdout.on('data', (chunk) => (output += chunk));
@@ -388,13 +394,42 @@ test('limits unfunded batches per payer', async () => {
   assert.equal(res.body.reason, 'batch_stream_pending_limit');
 });
 
-test('enforces the deployment-wide daily create limit', async () => {
-  for (const party of ['p3::1220a0000003', 'p4::1220a0000004', 'p5::1220a0000005']) {
-    assert.equal((await call('POST', '/api/distributions', { party, body: batch() })).status, 201);
-  }
-  const res = await call('POST', '/api/distributions', { party: 'p6::1220a0000006', body: batch() });
-  assert.equal(res.status, 429);
-  assert.equal(res.body.reason, 'batch_stream_daily_limit');
+test('concurrent creates from one payer cannot exceed the pending limit', async () => {
+  const party = 'p3::1220a0000003';
+  const results = await Promise.all(
+    [1, 2, 3].map((n) => call('POST', '/api/distributions', { party, body: batch(), headers: { 'Idempotency-Key': `burst-${n}` } })),
+  );
+  assert.deepEqual(results.map((r) => r.status).sort(), [201, 201, 429]);
+  assert.equal(results.find((r) => r.status === 429).body.reason, 'batch_stream_pending_limit');
+});
+
+test('concurrent creates cannot exceed the deployment-wide daily limit', async () => {
+  const parties = ['p4::1220a0000004', 'p5::1220a0000005', 'p6::1220a0000006'];
+  const results = await Promise.all(parties.map((party) => call('POST', '/api/distributions', { party, body: batch() })));
+  assert.deepEqual(results.map((r) => r.status).sort(), [201, 429, 429]);
+  assert.ok(results.filter((r) => r.status === 429).every((r) => r.body.reason === 'batch_stream_daily_limit'));
+});
+
+test('concurrent retries with one idempotency key create once', async () => {
+  const before = creates().length;
+  const results = await Promise.all(
+    [1, 2].map(() => call('POST', '/api/distributions', { party: PAYER, body: firstBody, headers: { 'Idempotency-Key': 'payroll-dec-1' } })),
+  );
+  assert.deepEqual(results.map((r) => r.status), [200, 200]);
+  assert.equal(creates().length, before);
+});
+
+test('a second proxy cannot share the distribution state file', async () => {
+  const second = spawn(process.execPath, [fileURLToPath(new URL('../dist/index.js', import.meta.url))], {
+    env: { ...proxyEnv, PROXY_PORT: '0' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  second.stdout.on('data', (chunk) => (output += chunk));
+  second.stderr.on('data', (chunk) => (output += chunk));
+  const code = await new Promise((resolve) => second.on('exit', resolve));
+  assert.notEqual(code, 0);
+  assert.match(output, /in use by process/);
 });
 
 test('the service token keeps the operator create path', async () => {
@@ -476,36 +511,7 @@ test('prepare-settlement refuses a consumed allocation', async () => {
 test('reconcile records a settlement that committed but was never recorded', async () => {
   seedRecord('rec-crash');
   ledger.fates.set('rec-crash-payer-alloc', 'archived');
-  ledger.updates.set('42', {
-    update: {
-      Transaction: {
-        value: {
-          updateId: 'settle-update-1',
-          effectiveAt: new Date().toISOString(),
-          events: [
-            {
-              ExercisedEvent: {
-                contractId: 'settlement-factory',
-                choice: 'SettlementFactory_SettleBatch',
-                consuming: false,
-                choiceArgument: {
-                  extraArgs: {
-                    meta: {
-                      values: {
-                        'cantonstreams.dev/stream-id': 'seed-rec-crash',
-                        'cantonstreams.dev/settlement-sequence': '1',
-                        'cantonstreams.dev/settled-at': new Date(Date.now() - 60_000).toISOString(),
-                      },
-                    },
-                  },
-                },
-              },
-            },
-          ],
-        },
-      },
-    },
-  });
+  ledger.updates.set('42', committedSettlement('rec-crash', 'settle-update-1'));
   seedAllocation('rec-crash-payer-next', 'seed-rec-crash', PAYER, { runway: true, settlementId: 'seed-rec-crash:funding:1' });
   seedAllocation('rec-crash-alice-next', 'seed-rec-crash', ALICE, { settlementId: 'seed-rec-crash:funding:1' });
   seedAllocation('rec-crash-bob-next', 'seed-rec-crash', BOB, { settlementId: 'seed-rec-crash:funding:1' });
@@ -526,13 +532,21 @@ test('reconcile records a settlement that committed but was never recorded', asy
   assert.equal(recorded.args.expectedSequence, '1');
 });
 
-function settlementUpdate(streamId, updateId) {
+function committedSettlement(cid, updateId, { sequence = 1, amounts = { r1: '5', r2: '7' }, delivered, exhausted = false } = {}) {
+  const streamId = `seed-${cid}`;
+  const legs = [
+    { id: 'r1', owner: ALICE },
+    { id: 'r2', owner: BOB },
+  ];
+  const allocations = [`${cid}-payer-alloc`, `${cid}-alice-alloc`, `${cid}-bob-alloc`];
+  const next = exhausted ? [null, null, null] : [`${cid}-payer-next`, `${cid}-alice-next`, `${cid}-bob-next`];
+  const account = (owner) => ({ owner, provider: null, id: '' });
   return {
     update: {
       Transaction: {
         value: {
           updateId,
-          effectiveAt: new Date().toISOString(),
+          effectiveAt: new Date(Date.now() - 30_000).toISOString(),
           events: [
             {
               ExercisedEvent: {
@@ -540,18 +554,42 @@ function settlementUpdate(streamId, updateId) {
                 choice: 'SettlementFactory_SettleBatch',
                 consuming: false,
                 choiceArgument: {
+                  transferLegs: legs.map((leg) => ({
+                    transferLegId: leg.id,
+                    sender: account(PAYER),
+                    receiver: account(leg.owner),
+                    amount: `${amounts[leg.id]}.0000000000`,
+                    instrumentId: 'Amulet',
+                    meta: { values: {} },
+                  })),
+                  allocations: allocations.map((allocationCid) => ({ allocationCid })),
                   extraArgs: {
                     meta: {
                       values: {
                         'cantonstreams.dev/stream-id': streamId,
-                        'cantonstreams.dev/settlement-sequence': '1',
-                        'cantonstreams.dev/settled-at': new Date(Date.now() - 30_000).toISOString(),
+                        'cantonstreams.dev/settlement-sequence': String(sequence),
                       },
                     },
                   },
                 },
+                exerciseResult: {
+                  allocationSettleResults: next.map((nextCid) => ({
+                    output: { tag: 'AllocationResult_Settled', value: { nextIterationAllocationCid: nextCid } },
+                  })),
+                },
               },
             },
+            ...allocations.map((contractId) => ({ ExercisedEvent: { contractId, choice: 'Archive', consuming: true } })),
+            ...legs.map((leg) => ({
+              CreatedEvent: {
+                contractId: `${cid}-${leg.id}-holding`,
+                templateId: '#splice-amulet:Splice.Amulet:Amulet',
+                createArgument: { owner: leg.owner, amount: { initialAmount: `${(delivered ?? amounts)[leg.id]}.0000000000` } },
+              },
+            })),
+            ...next.filter(Boolean).map((contractId) => ({
+              CreatedEvent: { contractId, templateId: '#splice-amulet:Splice.AmuletAllocationV2:AmuletAllocationV2', createArgument: {} },
+            })),
           ],
         },
       },
@@ -572,7 +610,7 @@ function exercisesSince(mark) {
 test('cancel records a settlement that committed just before it, then refunds the rest', async () => {
   seedRecord('rec-race1');
   ledger.fates.set('rec-race1-payer-alloc', 'archived');
-  ledger.updates.set('42', settlementUpdate('seed-rec-race1', 'settle-race-1'));
+  ledger.updates.set('42', committedSettlement('rec-race1', 'settle-race-1'));
   seedRolled('rec-race1', 'seed-rec-race1');
   const mark = ledger.log.length;
   const res = await call('POST', '/api/distributions/rec-race1/cancel', { party: PAYER });
@@ -608,7 +646,7 @@ test('a settlement committing in the middle of a cancel is recorded before the r
       ledger.allocations.delete(consumed);
     }
     ledger.fates.set('rec-race2-payer-alloc', 'archived');
-    ledger.updates.set('42', settlementUpdate('seed-rec-race2', 'settle-race-2'));
+    ledger.updates.set('42', committedSettlement('rec-race2', 'settle-race-2'));
     seedRolled('rec-race2', 'seed-rec-race2');
     return true;
   };
@@ -661,5 +699,45 @@ test('reconcile reports a record closed by a concurrent cancel instead of failin
     assert.equal(res.body.status, 'DistributionCancelled');
   } finally {
     ledger.onRecordChoice = null;
+  }
+});
+
+test('record-settlement records only what the committed settlement proves', async () => {
+  seedRecord('rec-verify');
+  ledger.updates.set('51', committedSettlement('rec-verify', 'settle-verify-1'));
+  const mark = ledger.log.length;
+  const res = await call('POST', '/api/distributions/rec-verify/record-settlement', {
+    service: true,
+    body: { settlementId: 'settle-verify-1' },
+  });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  const recorded = ledger.log.slice(mark).find((entry) => entry.choice === 'RecordDistributionSettlement');
+  assert.equal(recorded.args.newAllocationCid, 'rec-verify-payer-next');
+  assert.deepEqual(
+    recorded.args.newRecipientAuthorizations.map((auth) => auth.allocationCid),
+    ['rec-verify-alice-next', 'rec-verify-bob-next'],
+  );
+  assert.equal(recorded.args.grossAmount, '12.0000000000');
+});
+
+test('record-settlement rejects a settlement that differs from the batch or the claim', async () => {
+  const cases = [
+    ['rec-wrong-amount', { amounts: { r1: '6', r2: '6' } }, {}, 'leg_mismatch'],
+    ['rec-short-holding', { delivered: { r1: '5', r2: '6' } }, {}, 'holding_mismatch'],
+    ['rec-wrong-seq', { sequence: 2 }, {}, 'sequence_mismatch'],
+    ['rec-early-stop', { exhausted: true }, {}, 'replacement_mismatch'],
+    ['rec-bad-claim', {}, { grossAmount: '13' }, 'settlement_mismatch'],
+  ];
+  for (const [cid, settlement, claim, expected] of cases) {
+    seedRecord(cid);
+    ledger.updates.set(`u-${cid}`, committedSettlement(cid, `settle-${cid}`, settlement));
+    const mark = ledger.log.length;
+    const res = await call('POST', `/api/distributions/${cid}/record-settlement`, {
+      service: true,
+      body: { settlementId: `settle-${cid}`, ...claim },
+    });
+    assert.equal(res.status, 409, `${cid}: ${JSON.stringify(res.body)}`);
+    assert.ok(JSON.stringify(res.body).includes(expected), `${cid}: ${JSON.stringify(res.body)}`);
+    assert.ok(!ledger.log.slice(mark).some((entry) => entry.choice === 'RecordDistributionSettlement'));
   }
 });

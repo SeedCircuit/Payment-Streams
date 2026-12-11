@@ -330,7 +330,6 @@ async function recordAuthorizations(rec, live) {
 }
 
 async function settleIfDue(rec) {
-  const before = new Set((await allocations(rec.streamId)).map((a) => a.cid));
   const prepared = await proxy('POST', `/api/distributions/${rec.contractId}/prepare-settlement`, {}, SERVICE_TOKEN);
   if (prepared.status !== 200) return prepared.json?.reason ?? `HTTP ${prepared.status}`;
   const period = rec.settlementCount + 1;
@@ -340,22 +339,7 @@ async function settleIfDue(rec) {
     log(`${rec.streamId}: exiting before record-settlement (--crash-after-submit)`);
     process.exit(3);
   }
-  const body = { grossAmount: rec.grossAmountPerPeriod, settlementId: updateId, settledAt: prepared.json.settledAt };
-  const remaining = units(rec.totalFunded) - units(rec.totalGrossSettled) - units(rec.grossAmountPerPeriod);
-  if (remaining > 0n) {
-    const fresh = (await allocations(rec.streamId)).filter((a) => !before.has(a.cid));
-    const payerNext = fresh.find((a) => a.authorizer === rec.payerAccount.owner && hasRunway(a.nextIterationFunding));
-    if (!payerNext) throw new Error(`${rec.streamId}: payer allocation did not roll after period ${period}`);
-    const recipients = {};
-    for (const authorization of rec.recipientAuthorizations) {
-      const next = fresh.find((a) => a.authorizer === authorization.receiver.owner && !hasRunway(a.nextIterationFunding));
-      if (!next) throw new Error(`${rec.streamId}: allocation for ${authorization.receiver.owner} did not roll`);
-      recipients[authorization.authorizationId] = next.cid;
-    }
-    Object.assign(body, { newAllocationCid: payerNext.cid, newRecipientAllocationCids: recipients });
-  } else {
-    Object.assign(body, { newRecipientAllocationCids: {} });
-  }
+  const body = { grossAmount: rec.grossAmountPerPeriod, settlementId: updateId };
   await proxyOk('POST', `/api/distributions/${rec.contractId}/record-settlement`, body, SERVICE_TOKEN, 'record-settlement');
   log(`${rec.streamId}: period ${period} recorded`);
   return 'settled';

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { alertsToSend, evaluateHealth, trafficRemaining } from './distribution-health.mjs';
+import { alertsToSend, evaluateHealth, nextAlertState, trafficRemaining } from './distribution-health.mjs';
 
 const NOW = new Date('2026-12-11T12:00:00Z');
 const options = { heartbeatMaxAgeSeconds: 180, overdueGraceSeconds: 900, deadlineWarningSeconds: 86_400 };
@@ -88,4 +88,19 @@ test('alerts are sent on change, repeated hourly, and a recovery is announced on
   assert.equal(later.send, true);
   assert.equal(alertsToSend([], { fingerprint: first.fingerprint, sentAt: NOW.toISOString() }, NOW, 3600).send, true);
   assert.equal(alertsToSend([], { fingerprint: '', sentAt: NOW.toISOString() }, NOW, 3600).send, false);
+});
+
+test('a failed webhook delivery is retried on the next run', () => {
+  const alerts = [{ check: 'operator_heartbeat' }];
+  const first = alertsToSend(alerts, undefined, NOW, 3600);
+  const failed = nextAlertState(undefined, { ...first, delivered: false, now: NOW });
+  assert.equal(failed.sentAt, undefined);
+  assert.equal(failed.failedAttempts, 1);
+  const later = new Date(NOW.getTime() + 300_000);
+  const retry = alertsToSend(alerts, failed, later, 3600);
+  assert.equal(retry.send, true);
+  const sent = nextAlertState(failed, { ...retry, delivered: true, now: later });
+  assert.equal(sent.sentAt, later.toISOString());
+  assert.equal(sent.failedAttempts, undefined);
+  assert.equal(alertsToSend(alerts, sent, new Date(later.getTime() + 60_000), 3600).send, false);
 });

@@ -173,7 +173,11 @@ import {
   classifyAllocationConsumption,
   contractFate,
   listStreamAllocations,
+  SettlementVerificationError,
+  updateById,
   updateByOffset,
+  verifySettlementTransaction,
+  type VerifiedSettlement,
 } from './distribution-ledger.js';
 import { DistributionStore, loadIntegratorRegistry } from './distribution-store.js';
 import { featureForPath, featureMap, parseFeatures } from './features.js';
@@ -240,7 +244,13 @@ const INTEGRATOR_BY_PARTY = loadIntegratorRegistry(
 const DISTRIBUTION_CREATES_PER_HOUR = positiveIntEnv('PROXY_DISTRIBUTION_CREATES_PER_HOUR', 10);
 const DISTRIBUTION_MAX_PENDING_PER_PAYER = positiveIntEnv('PROXY_DISTRIBUTION_MAX_PENDING_PER_PAYER', 3);
 const DISTRIBUTION_DAILY_CREATE_LIMIT = positiveIntEnv('PROXY_DISTRIBUTION_DAILY_CREATE_LIMIT', 50);
-const distributionCreatesInFlight = new Set<string>();
+let selfServeCreateQueue: Promise<unknown> = Promise.resolve();
+
+function serializeSelfServeCreate<T>(task: () => Promise<T>): Promise<T> {
+  const run = selfServeCreateQueue.then(task, task);
+  selfServeCreateQueue = run.catch(() => undefined);
+  return run;
+}
 
 function distributionRegistryFor(instrument: { admin: string; id: string }): {
   registryApiUrl: string;
@@ -2350,11 +2360,7 @@ async function createSelfServeDistribution(
   const name = readBatchName(body['name']);
   const idempotencyKey = readIdempotencyKey(req, body);
   const streamId = idempotencyKey ? selfServeStreamId(caller, idempotencyKey) : crypto.randomUUID();
-  if (distributionCreatesInFlight.has(streamId)) {
-    throw new AuthError(409, 'batch_stream_create_in_progress', 'This batch stream is already being created');
-  }
-  distributionCreatesInFlight.add(streamId);
-  try {
+  await serializeSelfServeCreate(async () => {
     const records = await listDistributionsViaJson(operator);
     const existing = records.find((record) => record.streamId === streamId);
     if (existing) {
@@ -2389,7 +2395,7 @@ async function createSelfServeDistribution(
         `You already have ${pending} batch streams waiting for funding or recipients; finish or cancel one first`,
       );
     }
-    const nowMs = now.getTime();
+    const nowMs = Date.now();
     if (distributionStore.createsSince(nowMs - 3_600_000, caller) >= DISTRIBUTION_CREATES_PER_HOUR) {
       throw new AuthError(429, 'batch_stream_rate_limited', 'Too many batch streams created in the last hour');
     }
@@ -2416,9 +2422,7 @@ async function createSelfServeDistribution(
     distributionStore.recordCreate(caller, streamId, now);
     if (name) distributionStore.setName(streamId, name);
     res.status(201).json({ ...result, streamId, periods: plan.periods, ...(name ? { name } : {}) });
-  } finally {
-    distributionCreatesInFlight.delete(streamId);
-  }
+  });
 }
 
 app.post('/api/distributions', async (req, res) => {
@@ -2910,82 +2914,17 @@ app.post('/api/distributions/:contractId/record-settlement', async (req, res) =>
     const contractId = requireId(req.params['contractId'], 'contractId');
     const record = await getDistributionOrThrow(contractId);
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const grossAmount = requireAmount(body['grossAmount'], 'grossAmount');
-    const periodAmount = new Decimal(record.grossAmountPerPeriod);
-    if (!grossAmount.eq(periodAmount)) {
-      throw new AuthError(
-        400,
-        'invalid_distribution_settlement',
-        'grossAmount must equal one configured distribution period',
-      );
-    }
-    const remainingAfterSettlement = new Decimal(record.totalFunded)
-      .minus(record.totalGrossSettled)
-      .minus(grossAmount);
-    const newAllocationCid = optionalId(body['newAllocationCid'], 'newAllocationCid');
-    if (remainingAfterSettlement.gt(0) !== Boolean(newAllocationCid)) {
-      throw new AuthError(
-        400,
-        'invalid_distribution_settlement',
-        remainingAfterSettlement.gt(0)
-          ? 'newAllocationCid is required while funded runway remains'
-          : 'newAllocationCid must be omitted when the allocation runway is exhausted',
-      );
-    }
-    const replacementMapRaw = body['newRecipientAllocationCids'];
-    if (
-      replacementMapRaw !== undefined &&
-      (typeof replacementMapRaw !== 'object' ||
-        replacementMapRaw === null ||
-        Array.isArray(replacementMapRaw))
-    ) {
-      throw new AuthError(
-        400,
-        'invalid_input',
-        'Invalid newRecipientAllocationCids: expected an authorization-id to contract-id object',
-      );
-    }
-    const replacementMap = (replacementMapRaw ?? {}) as Record<string, unknown>;
-    const expectedAuthorizationIds = new Set(
-      record.recipientAuthorizations.map((authorization) => authorization.authorizationId),
-    );
-    const unexpectedAuthorizationIds = Object.keys(replacementMap).filter(
-      (authorizationId) => !expectedAuthorizationIds.has(authorizationId),
-    );
-    if (unexpectedAuthorizationIds.length > 0) {
-      throw new AuthError(
-        400,
-        'invalid_distribution_settlement',
-        `newRecipientAllocationCids contains unknown authorization ids: ${unexpectedAuthorizationIds.join(', ')}`,
-      );
-    }
-    const newRecipientAuthorizations = remainingAfterSettlement.gt(0)
-      ? record.recipientAuthorizations.map((authorization) => ({
-          ...authorization,
-          allocationCid: requireId(
-            replacementMap[authorization.authorizationId],
-            `newRecipientAllocationCids.${authorization.authorizationId}`,
-          ),
-        }))
-      : [];
-    if (!remainingAfterSettlement.gt(0) && Object.keys(replacementMap).length > 0) {
-      throw new AuthError(
-        400,
-        'invalid_distribution_settlement',
-        'newRecipientAllocationCids must be empty when the allocation runway is exhausted',
-      );
-    }
-    const result = await recordDistributionSettlementViaJson({
-      operator: requireDistributionOperator(),
-      contractId,
-      grossAmount,
-      grossAmountPerPeriod: record.grossAmountPerPeriod,
-      legs: record.legs,
-      settlementId: requireId(body['settlementId'], 'settlementId'),
-      settledAt: requireDate(body['settledAt'], 'settledAt'),
-      newAllocationCid,
-      newRecipientAuthorizations,
-      expectedSequence: record.settlementCount + 1,
+    const settlementId = requireId(body['settlementId'], 'settlementId');
+    const claimedGross = body['grossAmount'] === undefined ? undefined : requireAmount(body['grossAmount'], 'grossAmount');
+    const claimedAllocation = optionalId(body['newAllocationCid'], 'newAllocationCid');
+    const result = await recordVerifiedSettlement(record, settlementId, (verified) => {
+      if (claimedGross && !claimedGross.eq(verified.grossAmount)) {
+        return `grossAmount ${claimedGross.toFixed()} differs from the committed ${verified.grossAmount.toFixed()}`;
+      }
+      if (claimedAllocation && claimedAllocation !== verified.newAllocationCid) {
+        return 'newAllocationCid differs from the allocation the settlement created';
+      }
+      return undefined;
     });
     res.json(result);
   } catch (err) {
@@ -3095,6 +3034,42 @@ app.post('/api/distributions/:contractId/cancel', async (req, res) => {
   }
 });
 
+async function recordVerifiedSettlement(
+  record: DistributionRecordView,
+  settlementId: string,
+  crossCheck?: (verified: VerifiedSettlement) => string | undefined,
+): Promise<Record<string, unknown>> {
+  const operator = requireDistributionOperator();
+  let verified: VerifiedSettlement;
+  try {
+    verified = verifySettlementTransaction(await updateById(operator, settlementId), record);
+  } catch (err) {
+    if (err instanceof SettlementVerificationError) {
+      throw new AuthError(409, 'settlement_unverified', `${err.check}: ${err.message}`);
+    }
+    throw err;
+  }
+  const mismatch = crossCheck?.(verified);
+  if (mismatch) throw new AuthError(409, 'settlement_mismatch', mismatch);
+  return recordDistributionSettlementViaJson({
+    operator,
+    contractId: record.contractId,
+    grossAmount: verified.grossAmount,
+    grossAmountPerPeriod: record.grossAmountPerPeriod,
+    legs: record.legs,
+    settlementId: verified.updateId,
+    settledAt: verified.settledAt,
+    newAllocationCid: verified.newAllocationCid,
+    newRecipientAuthorizations: verified.newAllocationCid
+      ? record.recipientAuthorizations.map((authorization) => ({
+          ...authorization,
+          allocationCid: verified.newRecipientAllocationCids.get(authorization.authorizationId)!,
+        }))
+      : [],
+    expectedSequence: verified.sequence,
+  });
+}
+
 async function reconcileDistribution(
   record: DistributionRecordView,
   releaseOnRelease = true,
@@ -3141,63 +3116,7 @@ async function reconcileDistribution(
       `Allocation was consumed by update ${consumption.updateId}, which is not a settlement or release of this batch`,
     );
   }
-  const sequence = Number(consumption.meta['cantonstreams.dev/settlement-sequence']);
-  if (sequence !== record.settlementCount + 1) {
-    throw new AuthError(
-      409,
-      'reconcile_mismatch',
-      `Settlement ${consumption.updateId} is sequence ${sequence}, expected ${record.settlementCount + 1}`,
-    );
-  }
-  const settledAtRaw = consumption.meta['cantonstreams.dev/settled-at'] ?? consumption.effectiveAt;
-  if (!settledAtRaw) {
-    throw new AuthError(409, 'reconcile_mismatch', 'Settlement time could not be determined');
-  }
-  const periodAmount = new Decimal(record.grossAmountPerPeriod);
-  const remaining = new Decimal(record.totalFunded)
-    .minus(record.totalGrossSettled)
-    .minus(periodAmount);
-  let newAllocationCid: string | undefined;
-  const newRecipientAuthorizations: Array<DistributionRecordView['recipientAuthorizations'][number]> = [];
-  if (remaining.gt(0)) {
-    const rolled = (await listStreamAllocations(operator, record.streamId)).filter(
-      (allocation) => allocation.settlementId === record.lastFundingId,
-    );
-    newAllocationCid = rolled.find(
-      (allocation) => allocation.authorizer === record.payerAccount.owner && allocation.hasRunway,
-    )?.cid;
-    const used = new Set<string>();
-    for (const authorization of record.recipientAuthorizations) {
-      const next = rolled.find(
-        (allocation) =>
-          allocation.authorizer === authorization.receiver.owner &&
-          !allocation.hasRunway &&
-          !used.has(allocation.cid),
-      );
-      if (!next) break;
-      used.add(next.cid);
-      newRecipientAuthorizations.push({ ...authorization, allocationCid: next.cid });
-    }
-    if (!newAllocationCid || newRecipientAuthorizations.length !== record.recipientAuthorizations.length) {
-      throw new AuthError(
-        409,
-        'reconcile_incomplete',
-        `Settlement ${consumption.updateId} committed but its replacement allocations are not visible yet`,
-      );
-    }
-  }
-  const result = await recordDistributionSettlementViaJson({
-    operator,
-    contractId: record.contractId,
-    grossAmount: periodAmount,
-    grossAmountPerPeriod: record.grossAmountPerPeriod,
-    legs: record.legs,
-    settlementId: consumption.updateId,
-    settledAt: new Date(settledAtRaw),
-    newAllocationCid,
-    newRecipientAuthorizations,
-    expectedSequence: record.settlementCount + 1,
-  });
+  const result = await recordVerifiedSettlement(record, consumption.updateId);
   return { state: 'recorded', settlementUpdateId: consumption.updateId, ...result };
 }
 
