@@ -11,6 +11,31 @@ export const SESSION_EXPIRED_EVENT = 'cs:proxy-session-expired';
 
 const STORAGE_KEY = `cs.proxySession.${WALLET_NETWORK}`;
 const EXPIRY_SKEW_MS = 60_000;
+export const WALLET_RESPONSE_TIMEOUT_MS = 120_000;
+export const WALLET_NO_RESPONSE_MESSAGE =
+  'Your wallet did not respond. If your browser blocked a pop-up, allow pop-ups for this site, then click Sign to continue.';
+
+function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(WALLET_NO_RESPONSE_MESSAGE)), ms);
+    work.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+export function canOpenWalletWindow(): boolean {
+  if (typeof navigator === 'undefined') return true;
+  const activation = (navigator as { userActivation?: { isActive: boolean } }).userActivation;
+  return activation ? activation.isActive : true;
+}
 
 function isLive(s: ProxySession | null, party: string | null): s is ProxySession {
   return Boolean(
@@ -78,12 +103,12 @@ export async function signInWithWallet(
   if (!wallet.getSigningIdentity || !wallet.signMessage) {
     throw new Error('The connected wallet cannot sign in.');
   }
-  const identity = await wallet.getSigningIdentity();
+  const identity = await withTimeout(wallet.getSigningIdentity(), WALLET_RESPONSE_TIMEOUT_MS);
   const challenge = await postJson<{ challengeId: string; message: string }>(
     `${baseUrl}/api/auth/challenge`,
     { party: identity.partyId },
   );
-  const signature = await wallet.signMessage(challenge.message);
+  const signature = await withTimeout(wallet.signMessage(challenge.message), WALLET_RESPONSE_TIMEOUT_MS);
   const verified = await postJson<{ token: string; party: string; expiresAt: number | string }>(
     `${baseUrl}/api/auth/verify`,
     {

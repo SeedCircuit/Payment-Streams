@@ -5,6 +5,8 @@ import {
   SESSION_EXPIRED_EVENT,
   signalSessionExpired,
   signInWithWallet,
+  WALLET_NO_RESPONSE_MESSAGE,
+  WALLET_RESPONSE_TIMEOUT_MS,
 } from './proxySession.js';
 import type { StreamsWalletClient } from './wallet/types.js';
 
@@ -91,5 +93,23 @@ describe('proxy wallet session', () => {
     window.removeEventListener(SESSION_EXPIRED_EVENT, listener);
     expect(listener).toHaveBeenCalledTimes(1);
     clearProxySession();
+  });
+
+  it('gives up with a clear message when the wallet never answers the signature request', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => respond(200, { challengeId: 'c1', message: 'Sign in' })),
+      );
+      const wallet = fakeWallet({ signMessage: vi.fn(() => new Promise<string>(() => {})) });
+      const pending = signInWithWallet('https://proxy.example', wallet);
+      const outcome = expect(pending).rejects.toThrow(WALLET_NO_RESPONSE_MESSAGE);
+      await vi.advanceTimersByTimeAsync(WALLET_RESPONSE_TIMEOUT_MS + 1);
+      await outcome;
+      expect(loadProxySession(party)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
