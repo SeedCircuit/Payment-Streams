@@ -29,12 +29,14 @@ import {
   clearProxySession,
   loadProxySession,
   SESSION_EXPIRED_EVENT,
+  canOpenWalletWindow,
   signInWithWallet,
   type ProxySession,
 } from './proxySession.js';
 import { safeProxyUrl, useConnectionStore } from './connection.js';
 import { hasRestorableSession } from './wallet/swkSession.js';
 import { hasVaultedLoopSession } from './wallet/loopSessionVault.js';
+import { resetLoopToken } from '../lib/loopWallet.js';
 
 type WalletProvider = StreamsWalletProviderInfo | null;
 
@@ -316,6 +318,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setError(result.reason ?? 'Wallet connection rejected');
         return;
       }
+      resetLoopToken();
       if (await finish()) autoSignIn.current = true;
     } catch (err) {
       setError(await walletClient.describeConnectError(err));
@@ -342,6 +345,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setProxySession(null);
     setSignInError(null);
     autoSignIn.current = false;
+    resetLoopToken();
   }, []);
 
   const setDevCredentials = useCallback((token: string, party: string) => {
@@ -450,7 +454,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     if (autoSignIn.current) {
       autoSignIn.current = false;
-      void signIn();
+      if (canOpenWalletWindow()) void signIn();
     }
   }, [walletSessionMode, walletConnected, walletParty, proxySession, signIn]);
 

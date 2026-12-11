@@ -164,6 +164,10 @@ function readLoopToken(): string | null {
   return token;
 }
 
+export function resetLoopToken(): void {
+  loopAuthToken = null;
+}
+
 /**
  * True when the active wallet session is 5N Loop and we have an
  * auth token to call Loop's REST API.
@@ -198,9 +202,17 @@ export async function getLoopHoldings(): Promise<readonly LoopHolding[]> {
   const network = loopNetworkFromCaip2(status?.network?.networkId);
   const apiUrl = LOOP_API_URLS[network] ?? LOOP_API_URLS.devnet;
 
-  const res = await fetch(`${apiUrl}/api/v1/.connect/pair/account/holding`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  const fetchHoldings = (bearer: string) =>
+    fetch(`${apiUrl}/api/v1/.connect/pair/account/holding`, {
+      headers: { Authorization: `Bearer ${bearer}` },
+    });
+  let res = await fetchHoldings(token);
+  if (res.status === 401 || res.status === 403 || res.status === 404) {
+    resetLoopToken();
+    const fresh = readLoopToken();
+    if (fresh && fresh !== token) res = await fetchHoldings(fresh);
+    else loopAuthToken = token;
+  }
   if (res.status === 401 || res.status === 403) {
     throw new LoopWalletNotConnectedError(
       'Loop rejected the session token — re-sign into the wallet from the picker.',

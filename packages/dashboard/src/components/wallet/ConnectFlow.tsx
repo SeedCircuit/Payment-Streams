@@ -227,7 +227,7 @@ export function ConnectFlow() {
           {auth.isSigningIn ? (
             <Signing
               label="Sign in your wallet"
-              subLabel="The message only proves you control this party. It does not move funds."
+              subLabel="Approve it in your wallet's window. If none opened, allow pop-ups for this site. Signing does not move funds."
             />
           ) : auth.isConnecting ? (
             <Signing
