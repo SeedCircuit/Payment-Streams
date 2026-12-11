@@ -1,0 +1,163 @@
+import Decimal from 'decimal.js';
+import type { CreateBatchStreamParams } from '../../api/client.js';
+
+export type PeriodUnit = 'minutes' | 'hours' | 'days' | 'weeks';
+
+export interface BatchRecipientDraft {
+  readonly party: string;
+  readonly amount: string;
+}
+
+export interface BatchStreamDraft {
+  readonly recipients: readonly BatchRecipientDraft[];
+  readonly every: string;
+  readonly unit: PeriodUnit;
+  readonly start: string;
+  readonly periods: string;
+}
+
+export interface BatchStreamAsset {
+  readonly instrumentAdmin: string;
+  readonly instrumentId: string;
+  readonly decimals?: number;
+}
+
+export interface BatchStreamSummary {
+  readonly periodSeconds: number;
+  readonly periods: number;
+  readonly perPeriod: Decimal;
+  readonly totalLocked: Decimal;
+  readonly firstPaymentAt: Date;
+  readonly lastPaymentAt: Date;
+  readonly perRecipientTotal: readonly Decimal[];
+}
+
+export type BatchStreamValidation =
+  | {
+      readonly ok: true;
+      readonly summary: BatchStreamSummary;
+      readonly request: Omit<CreateBatchStreamParams, 'idempotencyKey'>;
+    }
+  | { readonly ok: false; readonly errors: Readonly<Record<string, string>> };
+
+export const BATCH_LIMITS = {
+  maxRecipients: 25,
+  maxPeriods: 52,
+  minPeriodSeconds: 300,
+  maxPeriodSeconds: 31 * 86_400,
+  startSkewMs: 5 * 60_000,
+  maxStartAheadMs: 30 * 86_400_000,
+} as const;
+
+const PARTY_PATTERN = /^[^,\r\n\s]+::[0-9a-fA-F]{8,}$/;
+const AMOUNT_PATTERN = /^\d+(\.\d+)?$/;
+const UNIT_SECONDS: Record<PeriodUnit, number> = {
+  minutes: 60,
+  hours: 3_600,
+  days: 86_400,
+  weeks: 604_800,
+};
+
+export function periodSecondsOf(every: string, unit: PeriodUnit): number {
+  const count = Number(every);
+  return Number.isSafeInteger(count) && count > 0 ? count * UNIT_SECONDS[unit] : Number.NaN;
+}
+
+export function parseRecipientList(text: string): BatchRecipientDraft[] {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#'))
+    .map((line) => {
+      const [party = '', amount = ''] = line.split(/[,\t;]/).map((part) => part.trim());
+      return { party, amount };
+    });
+}
+
+export function validateBatchStream(
+  draft: BatchStreamDraft,
+  payer: string,
+  asset: BatchStreamAsset | undefined,
+  now: Date,
+): BatchStreamValidation {
+  const errors: Record<string, string> = {};
+  if (!asset) errors['asset'] = 'Choose an asset';
+  const decimals = Math.min(asset?.decimals ?? 10, 10);
+
+  if (draft.recipients.length === 0) errors['recipients'] = 'Add at least one recipient';
+  if (draft.recipients.length > BATCH_LIMITS.maxRecipients) {
+    errors['recipients'] = `A batch can pay at most ${BATCH_LIMITS.maxRecipients} recipients`;
+  }
+  const seen = new Set<string>();
+  const amounts: Decimal[] = [];
+  draft.recipients.forEach((recipient, index) => {
+    const party = recipient.party.trim();
+    if (!PARTY_PATTERN.test(party)) {
+      errors[`recipients.${index}.party`] = 'Enter a full party id (name::fingerprint)';
+    } else if (party === payer) {
+      errors[`recipients.${index}.party`] = 'You cannot pay yourself';
+    } else if (seen.has(party)) {
+      errors[`recipients.${index}.party`] = 'This party is already in the list';
+    }
+    seen.add(party);
+    const amount = recipient.amount.trim();
+    if (!AMOUNT_PATTERN.test(amount) || new Decimal(amount).lte(0)) {
+      errors[`recipients.${index}.amount`] = 'Enter an amount greater than zero';
+      amounts.push(new Decimal(0));
+      return;
+    }
+    if (new Decimal(amount).decimalPlaces() > decimals) {
+      errors[`recipients.${index}.amount`] = `Use at most ${decimals} decimal places`;
+    }
+    amounts.push(new Decimal(amount));
+  });
+
+  const periodSeconds = periodSecondsOf(draft.every, draft.unit);
+  if (
+    !Number.isFinite(periodSeconds) ||
+    periodSeconds < BATCH_LIMITS.minPeriodSeconds ||
+    periodSeconds > BATCH_LIMITS.maxPeriodSeconds
+  ) {
+    errors['period'] = 'Pay every 5 minutes at the shortest and every 31 days at the longest';
+  }
+  const periods = Number(draft.periods);
+  if (!Number.isSafeInteger(periods) || periods < 1 || periods > BATCH_LIMITS.maxPeriods) {
+    errors['periods'] = `Choose between 1 and ${BATCH_LIMITS.maxPeriods} payments`;
+  }
+  const start = new Date(draft.start);
+  if (!Number.isFinite(start.getTime())) {
+    errors['start'] = 'Choose a start time';
+  } else if (start.getTime() < now.getTime() - BATCH_LIMITS.startSkewMs) {
+    errors['start'] = 'Start time is in the past';
+  } else if (start.getTime() > now.getTime() + BATCH_LIMITS.maxStartAheadMs) {
+    errors['start'] = 'Start within the next 30 days';
+  }
+
+  if (Object.keys(errors).length > 0 || !asset) return { ok: false, errors };
+
+  const perPeriod = amounts.reduce((sum, amount) => sum.plus(amount), new Decimal(0));
+  const periodMs = periodSeconds * 1000;
+  const startMs = start.getTime();
+  return {
+    ok: true,
+    summary: {
+      periodSeconds,
+      periods,
+      perPeriod,
+      totalLocked: perPeriod.times(periods),
+      firstPaymentAt: new Date(startMs + periodMs),
+      lastPaymentAt: new Date(startMs + periods * periodMs),
+      perRecipientTotal: amounts.map((amount) => amount.times(periods)),
+    },
+    request: {
+      instrumentId: { admin: asset.instrumentAdmin, id: asset.instrumentId },
+      periodSeconds,
+      startTime: start.toISOString(),
+      endTime: new Date(startMs + periods * periodMs).toISOString(),
+      legs: draft.recipients.map((recipient, index) => ({
+        receiver: { owner: recipient.party.trim() },
+        rule: { type: 'fixed' as const, amountPerPeriod: amounts[index]!.toFixed() },
+      })),
+    },
+  };
+}

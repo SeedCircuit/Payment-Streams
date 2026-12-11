@@ -220,6 +220,7 @@ export {
   buildAllocationCancel,
   buildBatchSettlement,
   buildAllocationFactoryAllocateJson,
+  buildAllocationCancelV2Json,
   buildSettlementFactorySettleBatchJson,
 } from './commands/allocation.js';
 
@@ -308,6 +309,7 @@ export type { AssetConfig, AssetRegistryFile } from './assets/registry.js';
 // Scan). Deleted together with the lane.
 export {
   fetchAllocationChoiceContext,
+  fetchAllocationV2ChoiceContext,
   fetchAllocationFactory,
   fetchSettlementFactory,
   RegistryApiError,

@@ -1,5 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { DistributionRecord, DistributionStatus } from '../api/client.js';
+import type {
+  CreateBatchStreamParams,
+  DistributionRecord,
+  DistributionStatus,
+} from '../api/client.js';
 import {
   authorizeDistributionReceiptWithWallet,
   fundDistributionWithWallet,
@@ -42,6 +46,28 @@ export function useAuthorizeDistributionReceipt() {
       receiverParty: string;
       receiverAccount: DistributionRecord['legs'][number]['receiver'];
     }) => authorizeDistributionReceiptWithWallet(client!, params),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['distributions'] });
+    },
+  });
+}
+
+export function useCreateDistribution() {
+  const client = useCantonClient();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (params: CreateBatchStreamParams) => client!.createDistribution(params),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['distributions'] });
+    },
+  });
+}
+
+export function useCancelDistribution() {
+  const client = useCantonClient();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (contractId: string) => client!.cancelDistribution(contractId),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['distributions'] });
     },

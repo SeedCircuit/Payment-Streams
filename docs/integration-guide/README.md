@@ -22,6 +22,7 @@ You do not need all of them. Most integrations use the SDK directly
 | Understand the integration architecture in 5 minutes | this README (you're here) |
 | **Use the V2-native AllocationRequest pattern (default going forward)** | [**`allocation-request-pattern.md`**](./allocation-request-pattern.md) |
 | Split each recurring payment across multiple destinations | [`multi-recipient-distributions.md`](./multi-recipient-distributions.md) |
+| Let a payer pay a list of recipients from its own wallet, self-service | [`batch-streams.md`](./batch-streams.md) |
 | **Run payroll or recurring payouts from your own validator, step by step** | [**`self-hosted-payroll.md`**](./self-hosted-payroll.md) |
 | Integrate the non-prefunded / rolling top-up flow (`StreamFlow`) | [`non-prefunded-flow.md`](./non-prefunded-flow.md) |
 | Onboard a hosted wallet end-to-end (connect/read/write/approval, capability matrix) | [`host-wallet-onboarding.md`](./host-wallet-onboarding.md) |

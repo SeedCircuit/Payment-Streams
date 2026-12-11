@@ -32,7 +32,7 @@ type NavEntry = NavItem | NavDivider;
 const NAV: ReadonlyArray<NavEntry> = [
   { route: '/', label: 'Dashboard', icon: 'Dashboard' },
   { route: '/streams', label: 'Streams', icon: 'Stream' },
-  { route: '/distributions', label: 'Distributions', icon: 'Layers', feature: 'distributions' },
+  { route: '/distributions', label: 'Batch streams', icon: 'Layers', feature: 'distributions' },
   { route: '/v1/escrows', label: 'Vault', icon: 'Lock', feature: 'vault' },
   { route: '/inbox', label: 'Inbox', icon: 'Inbox', badgeKey: 'inbox', feature: 'inbox' },
   { divider: true },

@@ -162,10 +162,21 @@ function attributionOf(ev) {
     const legs = arg.transferLegs ?? [];
     if (!values[META_KEY] || !legs.length) return undefined;
     const receivers = [...new Set(legs.map((l) => partyOf(l.receiver)).filter(Boolean))];
+    const streamId = values['cantonstreams.dev/stream-id'];
     return {
       ref: values[META_KEY], appMeta: values[APP_META_KEY], agreement: values[AGREEMENT_META_KEY],
       sender: partyOf(legs[0].sender), receiver: receivers[0], receivers,
       amount: legs.reduce((sum, l) => sum + Number(l.amount ?? 0), 0),
+      ...(streamId
+        ? {
+            streamId,
+            relationships: legs.map((l) => `${streamId}/${l.transferLegId}`),
+            period: values['cantonstreams.dev/period'] ?? values['cantonstreams.dev/settlement-sequence'],
+            activatedAt: values['cantonstreams.dev/activated-at'],
+            settledAt: values['cantonstreams.dev/settled-at'],
+            integratorMeta: values['cantonstreams.dev/integrator'],
+          }
+        : {}),
     };
   }
   const spec = ev.create_arguments?.allocation;
@@ -234,12 +245,17 @@ for (const e of state.evidence) {
     name: integrators.apps?.[e.app]?.name ?? e.app,
     settlements: 0, totalAmount: 0,
     streams: new Set(), senders: new Set(), receivers: new Set(),
+    batchRecords: new Set(), relationships: new Set(), activatedAt: [], settledAt: [],
     bySource: { registry: 0, tag: 0, namespace: 0 }, tagMismatches: 0,
     firstSeen: e.recordTime, lastSeen: e.recordTime,
   };
   a.settlements += 1;
   a.totalAmount += e.amount;
   a.streams.add(e.ref.replace(/:cycle-\d+$/, ''));
+  if (e.streamId) a.batchRecords.add(e.streamId);
+  for (const relationship of e.relationships ?? []) a.relationships.add(relationship);
+  if (e.activatedAt) a.activatedAt.push(e.activatedAt);
+  if (e.settledAt) a.settledAt.push(e.settledAt);
   if (e.sender) a.senders.add(e.sender);
   for (const r of e.receivers ?? [e.receiver]) if (r) a.receivers.add(r);
   a.bySource[e.source ?? 'namespace'] += 1;
@@ -247,6 +263,12 @@ for (const e of state.evidence) {
   if (e.recordTime < a.firstSeen) a.firstSeen = e.recordTime;
   if (e.recordTime > a.lastSeen) a.lastSeen = e.recordTime;
   apps.set(e.app, a);
+}
+
+function range(values) {
+  if (!values.length) return null;
+  const sorted = [...values].sort();
+  return { first: sorted[0], last: sorted[sorted.length - 1] };
 }
 
 const perApp = [...apps.values()]
@@ -258,6 +280,10 @@ const perApp = [...apps.values()]
       settlements: a.settlements,
       totalAmountSettled: Number(a.totalAmount.toFixed(10)),
       distinctStreams: a.streams.size,
+      distributionRecords: a.batchRecords.size,
+      recipientRelationships: a.relationships.size,
+      activatedAtRange: range(a.activatedAt),
+      settledAtRange: range(a.settledAt),
       distinctSenders: a.senders.size,
       distinctReceivers: a.receivers.size,
       attributedBy: a.bySource,
@@ -326,6 +352,8 @@ const report = {
     amountSettled: Number(included.reduce((s, e) => s + e.amount, 0).toFixed(10)),
     distinctApps: perApp.length,
     distinctStreams: new Set(included.map((e) => e.ref.replace(/:cycle-\d+$/, ''))).size,
+    distributionRecords: new Set(included.filter((e) => e.streamId).map((e) => e.streamId)).size,
+    recipientRelationships: new Set(included.flatMap((e) => e.relationships ?? [])).size,
     tagMismatches: tagMismatches.length,
   },
   perApp,
@@ -339,6 +367,7 @@ console.error('\nPer-app usage:');
 for (const a of perApp) {
   console.error(`  ${a.name.padEnd(28)} settlements=${String(a.settlements).padStart(5)}  ` +
     `amount=${String(a.totalAmountSettled).padStart(14)}  streams=${a.distinctStreams}  ` +
+    `relationships=${a.recipientRelationships}  ` +
     `receivers=${a.distinctReceivers}  traffic≈${(a.imputedTrafficBytes / 1000).toFixed(1)}KB/$${a.imputedTrafficUsd}` +
     `${a.imputedBurnCc !== undefined ? `/${a.imputedBurnCc}CC` : ''}  active ${a.firstSeen.slice(0, 10)}→${a.lastSeen.slice(0, 10)}`);
 }

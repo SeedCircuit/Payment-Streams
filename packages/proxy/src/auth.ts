@@ -421,6 +421,11 @@ async function authorizeUserRequest(req: Request, config: AuthConfig): Promise<A
   return { party, token: effectiveToken, actAs: [party] };
 }
 
+export function isServiceTokenRequest(req: Request, config: AuthConfig): boolean {
+  const token = extractToken(req);
+  return Boolean(config.serviceToken && token && constantTimeEquals(token, config.serviceToken));
+}
+
 function authorizeServiceRequest(req: Request, config: AuthConfig): AuthResult {
   const token = extractToken(req);
 

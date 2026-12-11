@@ -18,6 +18,8 @@ import { PoliciesPage } from './pages/PoliciesPage.js';
 import { ExecutionLogsPage } from './pages/ExecutionLogsPage.js';
 import { ExecutorStatusPage } from './pages/ExecutorStatusPage.js';
 import { DistributionsPage } from './pages/DistributionsPage.js';
+import { CreateBatchStreamPage } from './pages/CreateBatchStreamPage.js';
+import { BatchInvitePage } from './pages/BatchInvitePage.js';
 import { NotFoundPage } from './pages/NotFoundPage.js';
 import { FeatureGate } from './components/common/FeatureGate.js';
 
@@ -37,6 +39,8 @@ export function AppRoutes() {
         <Route path="/v1/escrows/:id" element={<FeatureGate feature="vault"><EscrowDetailPage /></FeatureGate>} />
         <Route path="/flows" element={<FeatureGate feature="flows"><FlowsPage /></FeatureGate>} />
         <Route path="/distributions" element={<FeatureGate feature="distributions"><DistributionsPage /></FeatureGate>} />
+        <Route path="/distributions/new" element={<FeatureGate feature="distributions"><CreateBatchStreamPage /></FeatureGate>} />
+        <Route path="/distributions/invite/:streamId" element={<FeatureGate feature="distributions"><BatchInvitePage /></FeatureGate>} />
         <Route path="/batch" element={<FeatureGate feature="v2"><BatchPage /></FeatureGate>} />
         <Route path="/inbox" element={<FeatureGate feature="inbox"><InboxPage /></FeatureGate>} />
         <Route path="/policies" element={<FeatureGate feature="policies"><PoliciesPage /></FeatureGate>} />

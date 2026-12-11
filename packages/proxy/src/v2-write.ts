@@ -25,13 +25,15 @@ export async function submitViaJson(
   tag: string,
   actAs: string[],
   commands: unknown[],
+  options: { readonly commandId?: string; readonly disclosedContracts?: ReadonlyArray<unknown> } = {},
 ): Promise<any> {
   return jsonLedger('POST', '/v2/commands/submit-and-wait', {
     commands,
-    commandId: `proxy-v2-${tag}-${Date.now()}-${++submitCounter}`,
+    commandId: options.commandId ?? `proxy-v2-${tag}-${Date.now()}-${++submitCounter}`,
     actAs,
     readAs: [],
     ...(USER_ID ? { userId: USER_ID } : {}),
+    ...(options.disclosedContracts?.length ? { disclosedContracts: options.disclosedContracts } : {}),
   });
 }
 

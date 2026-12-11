@@ -810,6 +810,21 @@ export class CantonStreamsApi {
     );
   }
 
+  async createDistribution(params: CreateBatchStreamParams): Promise<CreateBatchStreamResult> {
+    return this.request<CreateBatchStreamResult>('POST', '/api/distributions', {
+      ...params,
+      legs: params.legs.map((leg, index) => ({ legId: `r${index + 1}`, ...leg })),
+    });
+  }
+
+  async cancelDistribution(contractId: string): Promise<CancelBatchStreamResult> {
+    return this.request<CancelBatchStreamResult>(
+      'POST',
+      `/api/distributions/${encodeURIComponent(contractId)}/cancel`,
+      {},
+    );
+  }
+
   async prepareDistributionFunding(
     contractId: string,
     params: PrepareDistributionFundingParams,
@@ -1452,7 +1467,7 @@ export interface DistributionLeg {
 export interface DistributionRecipientAuthorization {
   readonly receiver: DistributionAccount;
   readonly authorizationId: string;
-  readonly allocationCid: string;
+  readonly allocationCid?: string;
 }
 
 export interface DistributionRecord {
@@ -1461,26 +1476,55 @@ export interface DistributionRecord {
   readonly operator: string;
   readonly payerAccount: DistributionAccount;
   readonly instrumentId: { readonly admin: string; readonly id: string };
-  readonly grossAmountPerPeriod: string;
+  readonly grossAmountPerPeriod?: string;
   readonly periodSeconds: number;
   readonly startTime: string;
   readonly endTime?: string;
   readonly legs: readonly DistributionLeg[];
   readonly fundingMode: 'MandateFunding' | 'PerCycleFunding' | 'EscrowFunding';
-  readonly totalFunded: string;
-  readonly totalGrossSettled: string;
-  readonly fundingCount: number;
+  readonly totalFunded?: string;
+  readonly totalGrossSettled?: string;
+  readonly fundingCount?: number;
   readonly settlementCount: number;
   readonly currentAllocationCid?: string;
   readonly originalAllocationId?: string;
   readonly lastFundingId?: string;
   readonly lastSettlementId?: string;
-  readonly fundingIds: readonly string[];
-  readonly settlementIds: readonly string[];
+  readonly fundingIds?: readonly string[];
+  readonly settlementIds?: readonly string[];
   readonly recipientAuthorizations: readonly DistributionRecipientAuthorization[];
-  readonly recipientAuthorizationIds: readonly string[];
+  readonly recipientAuthorizationIds?: readonly string[];
   readonly currentSettlementDeadline?: string;
   readonly status: DistributionStatus;
+  readonly viewerRole?: 'payer' | 'recipient' | 'operator';
+  readonly ownAmountPerPeriod?: string;
+  readonly ownSettledTotal?: string;
+}
+
+export interface CreateBatchStreamParams {
+  readonly instrumentId: { readonly admin: string; readonly id: string };
+  readonly periodSeconds: number;
+  readonly startTime: string;
+  readonly endTime: string;
+  readonly legs: ReadonlyArray<{
+    readonly receiver: { readonly owner: string };
+    readonly rule: { readonly type: 'fixed'; readonly amountPerPeriod: string };
+  }>;
+  readonly idempotencyKey: string;
+}
+
+export interface CreateBatchStreamResult {
+  readonly streamId: string;
+  readonly updateId?: string;
+  readonly contractId?: string;
+  readonly existing?: boolean;
+  readonly periods?: number;
+}
+
+export interface CancelBatchStreamResult {
+  readonly updateId: string;
+  readonly released: readonly string[];
+  readonly reason: string;
 }
 
 export interface PrepareDistributionFundingParams {

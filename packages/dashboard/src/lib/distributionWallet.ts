@@ -58,6 +58,9 @@ export async function fundDistributionWithWallet(
   if (!Number.isSafeInteger(params.periods) || params.periods < 1) {
     throw new Error('Funding runway must be at least one whole period.');
   }
+  if (!params.record.grossAmountPerPeriod) {
+    throw new Error('Only the payer can fund this batch stream');
+  }
   const periodAmount = new Decimal(params.record.grossAmountPerPeriod);
   const prefundedAmount = periodAmount.times(params.periods);
   const holdings = await readPayerHoldings(params.payerParty, {

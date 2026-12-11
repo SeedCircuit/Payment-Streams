@@ -6,10 +6,19 @@ All notable changes to Canton Payment Streams are documented here. The format is
 
 ### Added
 
+- **Batch streams.** A signed-in payer creates a distribution for itself from the dashboard (`/distributions/new`), funds it from its own wallet and sends each recipient an invite link (`/distributions/invite/<streamId>`) to authorize receipt. The proxy validates the request, computes the gross amount, derives the stream id from an idempotency key, and limits creates per payer, outstanding batches per payer and creates per day. See the batch streams guide.
+- `POST /api/distributions/:id/cancel` releases every live allocation of a distribution as the executor and only then cancels the record, returning whatever has not been paid to the payer. The reference operator gains a `cancel` command.
+- `POST /api/distributions/:id/reconcile` records a settlement that committed but was never recorded, and cancels a record whose allocation was released or whose deadline passed. The reference operator reconciles before every settlement, and `prepare-settlement` refuses a consumed allocation with `needs_reconcile`.
+- Distribution settlements also carry the period, paid leg ids, settlement and activation times and the payer's integrator id, and the usage report counts recipient relationships.
 - **Wallet sign-in.** With `PROXY_WALLET_LOGIN=true` a user proves control of their party by signing a one-time proxy challenge in their wallet; the proxy checks the key against the party's namespace and issues a short-lived session token (`/api/auth/challenge`, `/api/auth/verify`, `/api/auth/session`). The dashboard signs in automatically after connecting when built with `VITE_PROXY_AUTH=wallet-session`. See the wallet sign-in guide.
 - `PROXY_FEATURES` limits the route families a deployment serves; `/api/health` reports enabled features and the auth mode, and the dashboard hides switched-off pages.
 - dApp SDK wallets submit through `prepareExecuteAndWait`, so wallet-signed streams, inbox and distributions work with any CIP-103 wallet, not only Loop.
 - MainNet startup requires wallet sign-in, an explicit feature list without custody, flows, V2, policies or hosted submits, and explicit operator parties. A MainNet dashboard build fails on devnet, testnet or localhost settings.
+
+### Changed
+
+- Distribution reads are scoped per viewer: recipients see only their own legs, amounts and authorization; other recipients, totals and allocation ids are visible only to the payer and operator readers.
+- The dashboard's Distributions page is now Batch streams.
 
 ## [1.1.0] - 2026-12-10
 

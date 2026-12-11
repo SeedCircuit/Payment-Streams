@@ -219,6 +219,22 @@ export async function fetchAllocationChoiceContext(
   return mapChoiceContext(contextBody);
 }
 
+export async function fetchAllocationV2ChoiceContext(params: {
+  readonly registryApiUrl: string;
+  readonly allocationId: string;
+  readonly action: 'cancel' | 'withdraw';
+  readonly token?: string | undefined;
+  readonly headers?: Readonly<Record<string, string>> | undefined;
+}): Promise<ChoiceContextV1> {
+  const base = params.registryApiUrl.replace(/\/$/, '');
+  const url =
+    `${base}/registry/allocations/v2/${encodeURIComponent(params.allocationId)}` +
+    `/choice-contexts/${params.action}`;
+  const response = await postJson(url, { meta: {}, excludeDebugFields: true }, params.token, params.headers);
+  const contextBody = (response['choiceContext'] ?? response) as Record<string, unknown>;
+  return mapChoiceContext(contextBody);
+}
+
 /**
  * Resolve the registry's `AllocationFactory` for creating a V1
  * Allocation (used by senders without a wallet UI — e.g. probe scripts

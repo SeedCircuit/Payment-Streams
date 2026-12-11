@@ -42,6 +42,8 @@
  *   PROXY_ESCROW_OPERATOR — Party ID for the escrow operator
  */
 
+import path from 'node:path';
+
 import express from 'express';
 import cors from 'cors';
 import Decimal from 'decimal.js';
@@ -83,6 +85,7 @@ import {
   authorizeRequest,
   getRequiredRole,
   enforceRole,
+  isServiceTokenRequest,
   logAuthConfig,
 } from './auth.js';
 import {
@@ -158,8 +161,19 @@ import {
   recordDistributionFundingViaJson,
   recordDistributionRecipientAuthorizationViaJson,
   recordDistributionSettlementViaJson,
+  projectDistributionFor,
+  selfServeStreamId,
+  validateSelfServeDistribution,
   type DistributionRecordView,
 } from './distribution.js';
+import {
+  cancelStreamAllocation,
+  classifyAllocationConsumption,
+  contractFate,
+  listStreamAllocations,
+  updateByOffset,
+} from './distribution-ledger.js';
+import { DistributionStore, loadIntegratorRegistry } from './distribution-store.js';
 import { featureForPath, featureMap, parseFeatures } from './features.js';
 import { WalletLogin, WalletLoginError, walletLoginEnabled } from './wallet-login.js';
 
@@ -202,6 +216,29 @@ const DISTRIBUTION_ALLOCATION_FACTORY_INTERFACE_ID =
 const DISTRIBUTION_SETTLEMENT_FACTORY_INTERFACE_ID =
   process.env['V2_SETTLEMENT_FACTORY_INTERFACE_ID']?.trim() ||
   DEFAULT_DISTRIBUTION_SETTLEMENT_FACTORY_INTERFACE_ID;
+
+function positiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`${name} must be a positive integer`);
+  }
+  return value;
+}
+
+const V1_STATE_FILE_ENV = process.env['V1_STATE_FILE']?.trim();
+const DISTRIBUTION_STATE_FILE =
+  process.env['PROXY_DISTRIBUTION_STATE_FILE']?.trim() ||
+  (V1_STATE_FILE_ENV ? path.join(path.dirname(V1_STATE_FILE_ENV), 'distribution-state.json') : undefined);
+const distributionStore = new DistributionStore(DISTRIBUTION_STATE_FILE);
+const INTEGRATOR_BY_PARTY = loadIntegratorRegistry(
+  process.env['PROXY_INTEGRATORS_FILE']?.trim() || undefined,
+);
+const DISTRIBUTION_CREATES_PER_HOUR = positiveIntEnv('PROXY_DISTRIBUTION_CREATES_PER_HOUR', 10);
+const DISTRIBUTION_MAX_PENDING_PER_PAYER = positiveIntEnv('PROXY_DISTRIBUTION_MAX_PENDING_PER_PAYER', 3);
+const DISTRIBUTION_DAILY_CREATE_LIMIT = positiveIntEnv('PROXY_DISTRIBUTION_DAILY_CREATE_LIMIT', 50);
+const distributionCreatesInFlight = new Set<string>();
 
 function distributionRegistryFor(instrument: { admin: string; id: string }): {
   registryApiUrl: string;
@@ -2218,7 +2255,10 @@ app.get('/api/distributions', async (req, res) => {
     if (typeof status === 'string') {
       records = records.filter((record) => record.status === status);
     }
-    res.json(serializeForJson(records));
+    const fullAccess = OPERATOR_READERS.has(auth.party);
+    res.json(
+      serializeForJson(records.map((record) => projectDistributionFor(record, auth.party, fullAccess))),
+    );
   } catch (err) {
     handleError(res, err, 'listDistributions');
   }
@@ -2231,14 +2271,139 @@ app.get('/api/distributions/:contractId', async (req, res) => {
     if (!canReadDistribution(auth.party, record)) {
       throw new AuthError(403, 'read_scope_violation', 'You are not a participant in this distribution');
     }
-    res.json(serializeForJson(record));
+    res.json(
+      serializeForJson(
+        projectDistributionFor(record, auth.party, OPERATOR_READERS.has(auth.party)),
+      ),
+    );
   } catch (err) {
     handleError(res, err, 'getDistribution');
   }
 });
 
+function readIdempotencyKey(req: express.Request, body: Record<string, unknown>): string | undefined {
+  const header = req.headers['idempotency-key'];
+  const raw = typeof header === 'string' ? header : body['idempotencyKey'];
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string' || raw.length > 128 || !/^[A-Za-z0-9._:-]+$/.test(raw)) {
+    throw new AuthError(400, 'invalid_input', 'Invalid Idempotency-Key: use up to 128 letters, digits, ".", "_", ":" or "-"');
+  }
+  return raw;
+}
+
+function isPendingDistribution(record: DistributionRecordView): boolean {
+  return record.status === 'AwaitingFunding' || record.status === 'AwaitingRecipients'
+    ? record.settlementCount === 0
+    : false;
+}
+
+async function createSelfServeDistribution(
+  req: express.Request,
+  res: express.Response,
+  caller: string,
+): Promise<void> {
+  const body = requireNonEmptyObject(req.body, 'request body');
+  const operator = requireDistributionOperator();
+  const now = new Date();
+  const plan = validateSelfServeDistribution({
+    caller,
+    payerAccount:
+      body['payerAccount'] === undefined
+        ? { owner: caller, id: '' }
+        : parseDistributionAccount(body['payerAccount'], 'payerAccount'),
+    legs: parseDistributionLegs(body['legs']),
+    periodSeconds: Number(body['periodSeconds']),
+    startTime: requireDate(body['startTime'], 'startTime'),
+    endTime: optionalDate(body['endTime'], 'endTime'),
+    now,
+  });
+  validateDistributionInput(plan.grossAmountPerPeriod, plan.legs);
+  const instrumentId = parseInstrumentId(body['instrumentId']);
+  const asset = resolveAssetForInstrument(instrumentId);
+  if (!asset) {
+    throw new AuthError(
+      400,
+      'distribution_asset_unsupported',
+      `Instrument ${instrumentId.id} (${instrumentId.admin}) is not a configured asset on this deployment`,
+    );
+  }
+  distributionRegistryFor(instrumentId);
+  plan.legs.forEach((leg, index) => {
+    if (
+      leg.rule.type === 'fixed' &&
+      new Decimal(leg.rule.amountPerPeriod).decimalPlaces() > asset.decimals
+    ) {
+      throw new AuthError(
+        400,
+        'invalid_batch_stream',
+        `Recipient ${index + 1}: ${asset.displayName} amounts allow at most ${asset.decimals} decimal places`,
+      );
+    }
+  });
+  const idempotencyKey = readIdempotencyKey(req, body);
+  const streamId = idempotencyKey ? selfServeStreamId(caller, idempotencyKey) : crypto.randomUUID();
+  if (distributionCreatesInFlight.has(streamId)) {
+    throw new AuthError(409, 'batch_stream_create_in_progress', 'This batch stream is already being created');
+  }
+  distributionCreatesInFlight.add(streamId);
+  try {
+    const records = await listDistributionsViaJson(operator);
+    const existing = records.find((record) => record.streamId === streamId);
+    if (existing) {
+      if (existing.payerAccount.owner !== caller) {
+        throw new AuthError(409, 'batch_stream_conflict', 'Idempotency-Key is already in use');
+      }
+      res.status(200).json({ streamId, contractId: existing.contractId, existing: true });
+      return;
+    }
+    const pending = records.filter(
+      (record) => record.payerAccount.owner === caller && isPendingDistribution(record),
+    ).length;
+    if (pending >= DISTRIBUTION_MAX_PENDING_PER_PAYER) {
+      throw new AuthError(
+        429,
+        'batch_stream_pending_limit',
+        `You already have ${pending} batch streams waiting for funding or recipients; finish or cancel one first`,
+      );
+    }
+    const nowMs = now.getTime();
+    if (distributionStore.createsSince(nowMs - 3_600_000, caller) >= DISTRIBUTION_CREATES_PER_HOUR) {
+      throw new AuthError(429, 'batch_stream_rate_limited', 'Too many batch streams created in the last hour');
+    }
+    if (distributionStore.createsSince(nowMs - 86_400_000) >= DISTRIBUTION_DAILY_CREATE_LIMIT) {
+      throw new AuthError(
+        429,
+        'batch_stream_daily_limit',
+        'This deployment has reached its daily limit for new batch streams; try again later',
+      );
+    }
+    const result = await createDistributionViaJson({
+      streamId,
+      operator,
+      payerAccount: plan.payerAccount,
+      instrumentId,
+      grossAmountPerPeriod: plan.grossAmountPerPeriod,
+      periodSeconds: Number(body['periodSeconds']),
+      startTime: requireDate(body['startTime'], 'startTime'),
+      endTime: optionalDate(body['endTime'], 'endTime'),
+      legs: plan.legs,
+      fundingMode: 'EscrowFunding',
+      observers: [],
+    });
+    distributionStore.recordCreate(caller, streamId, now);
+    res.status(201).json({ ...result, streamId, periods: plan.periods });
+  } finally {
+    distributionCreatesInFlight.delete(streamId);
+  }
+}
+
 app.post('/api/distributions', async (req, res) => {
   try {
+    if (!isServiceTokenRequest(req, authConfig)) {
+      const auth = await authorizeRequest(req, 'create', authConfig);
+      await createSelfServeDistribution(req, res, auth.party);
+      return;
+    }
     await authorizeRequest(req, 'finalize', authConfig);
     const body = requireNonEmptyObject(req.body, 'request body');
     const operator = requireDistributionOperator();
@@ -2589,8 +2754,9 @@ app.post('/api/distributions/:contractId/activate', async (req, res) => {
   try {
     await authorizeRequest(req, 'finalize', authConfig);
     const contractId = requireId(req.params['contractId'], 'contractId');
-    await getDistributionOrThrow(contractId);
+    const record = await getDistributionOrThrow(contractId);
     const result = await activateDistributionViaJson(requireDistributionOperator(), contractId);
+    distributionStore.markActivated(record.streamId, new Date());
     res.json(result);
   } catch (err) {
     handleError(res, err, 'activateDistribution');
@@ -2642,10 +2808,20 @@ app.post('/api/distributions/:contractId/prepare-settlement', async (req, res) =
     if (fundedOutstanding.lt(periodAmount)) {
       throw new AuthError(409, 'distribution_funding_exhausted', 'Funded runway is exhausted');
     }
+    const allocationFate = await contractFate(record.operator, record.currentAllocationCid);
+    if (allocationFate.kind === 'archived') {
+      throw new AuthError(
+        409,
+        'needs_reconcile',
+        'The recorded payer allocation is no longer active; reconcile this distribution before settling',
+      );
+    }
     const remainingAfterSettlement = fundedOutstanding.minus(periodAmount);
     const nextIterationFunding = remainingAfterSettlement.gt(0)
       ? { [record.instrumentId.id]: remainingAfterSettlement }
       : undefined;
+    const activatedAt = distributionStore.activatedAt(record.streamId);
+    const integrator = INTEGRATOR_BY_PARTY.get(record.payerAccount.owner);
     const prepared = await prepareDistributionSettlement({
       payerAccount: record.payerAccount,
       instrumentId: record.instrumentId,
@@ -2673,7 +2849,12 @@ app.post('/api/distributions/:contractId/prepare-settlement', async (req, res) =
         'cantonstreams.dev/settlement-sequence': String(record.settlementCount + 1),
         'cantonstreams.dev/ref': `${record.streamId}:cycle-${record.settlementCount + 1}`,
         'cantonstreams.dev/v': '1',
+        'cantonstreams.dev/period': String(record.settlementCount + 1),
+        'cantonstreams.dev/settled-at': settledAt.toISOString(),
+        'cantonstreams.dev/legs': record.legs.map((leg) => leg.legId).join(','),
+        ...(activatedAt ? { 'cantonstreams.dev/activated-at': activatedAt } : {}),
         ...(STREAMS_APP_ID ? { 'cantonstreams.dev/app': STREAMS_APP_ID } : {}),
+        ...(integrator ? { 'cantonstreams.dev/integrator': integrator } : {}),
       },
     });
     res.json(
@@ -2785,6 +2966,171 @@ app.post('/api/distributions/:contractId/record-settlement', async (req, res) =>
     res.json(result);
   } catch (err) {
     handleError(res, err, 'recordDistributionSettlement');
+  }
+});
+
+const CLOSED_DISTRIBUTION_STATUSES = new Set(['DistributionCompleted', 'DistributionCancelled']);
+
+async function releaseDistribution(
+  record: DistributionRecordView,
+  reason: string,
+): Promise<{ updateId: string; released: string[]; reason: string }> {
+  const operator = requireDistributionOperator();
+  const registry = distributionRegistryFor(record.instrumentId);
+  const live = await listStreamAllocations(operator, record.streamId);
+  const released: string[] = [];
+  for (const allocation of live) {
+    await cancelStreamAllocation({
+      operator,
+      allocationCid: allocation.cid,
+      registryApiUrl: registry.registryApiUrl,
+      registryToken: registry.registryToken,
+      commandId: `${record.streamId}-release-${allocation.cid.slice(-32)}`,
+    });
+    released.push(allocation.cid);
+  }
+  const remaining = await listStreamAllocations(operator, record.streamId);
+  if (remaining.length > 0) {
+    throw new AuthError(
+      409,
+      'allocation_release_incomplete',
+      `${remaining.length} allocation(s) for this batch are still active, so the batch was not cancelled; retry to release them`,
+    );
+  }
+  const result = await changeDistributionStateViaJson(
+    operator,
+    record.contractId,
+    'cancel',
+    record.currentAllocationCid,
+  );
+  return { ...result, released, reason };
+}
+
+app.post('/api/distributions/:contractId/cancel', async (req, res) => {
+  try {
+    const service = isServiceTokenRequest(req, authConfig);
+    const auth = await authorizeRequest(req, service ? 'finalize' : 'cancel', authConfig);
+    const record = await getDistributionOrThrow(requireId(req.params['contractId'], 'contractId'));
+    if (!service) enforceRole(auth.party, getRequiredRole('cancel'), record.payerAccount.owner);
+    if (CLOSED_DISTRIBUTION_STATUSES.has(record.status)) {
+      throw new AuthError(409, 'distribution_closed', 'This batch stream is already closed');
+    }
+    res.json(await releaseDistribution(record, service ? 'operator_cancelled' : 'payer_cancelled'));
+  } catch (err) {
+    handleError(res, err, 'cancelDistribution');
+  }
+});
+
+app.post('/api/distributions/:contractId/reconcile', async (req, res) => {
+  try {
+    await authorizeRequest(req, 'finalize', authConfig);
+    const record = await getDistributionOrThrow(requireId(req.params['contractId'], 'contractId'));
+    const operator = requireDistributionOperator();
+    const tracked =
+      record.status === 'DistributionActive' ||
+      record.status === 'DistributionPaused' ||
+      record.status === 'AwaitingRecipients';
+    if (!tracked || !record.currentAllocationCid) {
+      res.json({ state: 'idle' });
+      return;
+    }
+    const fate = await contractFate(operator, record.currentAllocationCid);
+    if (fate.kind === 'unknown') {
+      res.json({ state: 'unknown' });
+      return;
+    }
+    if (fate.kind === 'live') {
+      const deadline = record.currentSettlementDeadline
+        ? Date.parse(record.currentSettlementDeadline)
+        : Number.NaN;
+      if (Number.isFinite(deadline) && deadline < Date.now()) {
+        res.json({ state: 'released', ...(await releaseDistribution(record, 'deadline_passed')) });
+        return;
+      }
+      res.json({ state: 'live' });
+      return;
+    }
+    const consumption = classifyAllocationConsumption(
+      await updateByOffset(operator, fate.offset),
+      record.currentAllocationCid,
+      record.streamId,
+    );
+    if (consumption.kind === 'released') {
+      res.json({
+        state: 'released',
+        consumedBy: consumption.choice,
+        consumedIn: consumption.updateId,
+        ...(await releaseDistribution(record, 'allocation_released')),
+      });
+      return;
+    }
+    if (consumption.kind === 'unknown') {
+      throw new AuthError(
+        409,
+        'reconcile_unclassified',
+        `Allocation was consumed by update ${consumption.updateId}, which is not a settlement or release of this batch`,
+      );
+    }
+    const sequence = Number(consumption.meta['cantonstreams.dev/settlement-sequence']);
+    if (sequence !== record.settlementCount + 1) {
+      throw new AuthError(
+        409,
+        'reconcile_mismatch',
+        `Settlement ${consumption.updateId} is sequence ${sequence}, expected ${record.settlementCount + 1}`,
+      );
+    }
+    const settledAtRaw = consumption.meta['cantonstreams.dev/settled-at'] ?? consumption.effectiveAt;
+    if (!settledAtRaw) {
+      throw new AuthError(409, 'reconcile_mismatch', 'Settlement time could not be determined');
+    }
+    const periodAmount = new Decimal(record.grossAmountPerPeriod);
+    const remaining = new Decimal(record.totalFunded)
+      .minus(record.totalGrossSettled)
+      .minus(periodAmount);
+    let newAllocationCid: string | undefined;
+    const newRecipientAuthorizations: Array<DistributionRecordView['recipientAuthorizations'][number]> = [];
+    if (remaining.gt(0)) {
+      const rolled = (await listStreamAllocations(operator, record.streamId)).filter(
+        (allocation) => allocation.settlementId === record.lastFundingId,
+      );
+      newAllocationCid = rolled.find(
+        (allocation) => allocation.authorizer === record.payerAccount.owner && allocation.hasRunway,
+      )?.cid;
+      const used = new Set<string>();
+      for (const authorization of record.recipientAuthorizations) {
+        const next = rolled.find(
+          (allocation) =>
+            allocation.authorizer === authorization.receiver.owner &&
+            !allocation.hasRunway &&
+            !used.has(allocation.cid),
+        );
+        if (!next) break;
+        used.add(next.cid);
+        newRecipientAuthorizations.push({ ...authorization, allocationCid: next.cid });
+      }
+      if (!newAllocationCid || newRecipientAuthorizations.length !== record.recipientAuthorizations.length) {
+        throw new AuthError(
+          409,
+          'reconcile_incomplete',
+          `Settlement ${consumption.updateId} committed but its replacement allocations are not visible yet`,
+        );
+      }
+    }
+    const result = await recordDistributionSettlementViaJson({
+      operator,
+      contractId: record.contractId,
+      grossAmount: periodAmount,
+      grossAmountPerPeriod: record.grossAmountPerPeriod,
+      legs: record.legs,
+      settlementId: consumption.updateId,
+      settledAt: new Date(settledAtRaw),
+      newAllocationCid,
+      newRecipientAuthorizations,
+      expectedSequence: record.settlementCount + 1,
+    });
+    res.json({ state: 'recorded', settlementUpdateId: consumption.updateId, ...result });
+  } catch (err) {
+    handleError(res, err, 'reconcileDistribution');
   }
 });
 

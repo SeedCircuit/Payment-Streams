@@ -363,6 +363,24 @@ export interface SettlementFactorySettleBatchJsonParams extends BatchSettlementP
   readonly extraArgsMeta?: AllocationMetadata | undefined;
 }
 
+export function buildAllocationCancelV2Json(params: {
+  readonly actors: ReadonlyArray<string>;
+  readonly choiceContextValues?: Readonly<Record<string, unknown>> | undefined;
+  readonly meta?: AllocationMetadata | undefined;
+}): Record<string, unknown> {
+  const actors = [...new Set(params.actors)];
+  if (actors.length === 0 || actors.some((actor) => actor.trim() === '')) {
+    throw new Error('Allocation_Cancel requires at least one actor');
+  }
+  return {
+    actors,
+    extraArgs: {
+      context: { values: { ...(params.choiceContextValues ?? {}) } },
+      meta: metadataToDaJson(params.meta),
+    },
+  };
+}
+
 export function buildSettlementFactorySettleBatchJson(
   params: SettlementFactorySettleBatchJsonParams,
 ): Record<string, unknown> {

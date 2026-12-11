@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 import Decimal from 'decimal.js';
 import {
   buildDistributionAllocationFactoryPlan,
@@ -17,6 +19,7 @@ import {
   type NextIterationFunding,
 } from '@canton-streams/sdk';
 
+import { AuthError } from './auth.js';
 import { createCommand, dec, exerciseCommand, submitViaJson, updateIdOf } from './v2-write.js';
 import { listActiveContractsViaJson } from './v2-read.js';
 
@@ -576,4 +579,176 @@ export function changeDistributionStateViaJson(
     choices[action],
     action === 'cancel' ? { releasedAllocationCid: releasedAllocationCid ?? null } : {},
   );
+}
+
+export const SELF_SERVE_LIMITS = {
+  minPeriodSeconds: 300,
+  maxPeriodSeconds: 31 * 86_400,
+  maxPeriods: 52,
+  maxLegs: 25,
+  maxStartSkewMs: 5 * 60_000,
+  maxStartAheadMs: 30 * 86_400_000,
+} as const;
+
+export interface SelfServeDistributionInput {
+  readonly caller: string;
+  readonly payerAccount: AccountV2 & { readonly owner: string };
+  readonly legs: ReadonlyArray<DistributionLeg>;
+  readonly periodSeconds: number;
+  readonly startTime: Date;
+  readonly endTime: Date | undefined;
+  readonly now: Date;
+}
+
+export interface SelfServeDistributionPlan {
+  readonly payerAccount: AccountV2 & { readonly owner: string };
+  readonly legs: ReadonlyArray<DistributionLeg>;
+  readonly grossAmountPerPeriod: Decimal;
+  readonly periods: number;
+}
+
+function invalidBatch(message: string): AuthError {
+  return new AuthError(400, 'invalid_batch_stream', message);
+}
+
+export function validateSelfServeDistribution(
+  input: SelfServeDistributionInput,
+): SelfServeDistributionPlan {
+  if (input.payerAccount.owner !== input.caller) {
+    throw new AuthError(403, 'role_mismatch', 'A batch stream can only be created by the party that funds it');
+  }
+  if (input.payerAccount.provider || input.payerAccount.id !== '') {
+    throw invalidBatch('Batch streams fund from the payer party itself; provider and account id must be empty');
+  }
+  if (input.legs.length === 0 || input.legs.length > SELF_SERVE_LIMITS.maxLegs) {
+    throw invalidBatch(`A batch stream needs between 1 and ${SELF_SERVE_LIMITS.maxLegs} recipients`);
+  }
+  const receivers = new Set<string>();
+  const legs = input.legs.map((leg, index) => {
+    if (leg.rule.type !== 'fixed') {
+      throw invalidBatch('Batch streams pay a fixed amount to each recipient every period');
+    }
+    const amount = new Decimal(leg.rule.amountPerPeriod);
+    if (!amount.isFinite() || amount.lte(0)) {
+      throw invalidBatch(`Recipient ${index + 1}: amount per period must be greater than zero`);
+    }
+    if (amount.decimalPlaces() > 10) {
+      throw invalidBatch(`Recipient ${index + 1}: amount per period allows at most 10 decimal places`);
+    }
+    if (leg.receiver.provider || leg.receiver.id !== '') {
+      throw invalidBatch(`Recipient ${index + 1}: provider and account id must be empty`);
+    }
+    const owner = leg.receiver.owner;
+    if (!owner) {
+      throw invalidBatch(`Recipient ${index + 1}: party is required`);
+    }
+    if (owner === input.caller) {
+      throw invalidBatch(`Recipient ${index + 1}: the payer cannot also be a recipient`);
+    }
+    if (receivers.has(owner)) {
+      throw invalidBatch(`Recipient ${index + 1}: each party can appear only once`);
+    }
+    receivers.add(owner);
+    return {
+      legId: `r${index + 1}`,
+      receiver: { owner, id: '' },
+      rule: { type: 'fixed' as const, amountPerPeriod: amount.toFixed(10) },
+    };
+  });
+  const grossAmountPerPeriod = legs.reduce(
+    (sum, leg) => sum.plus(leg.rule.amountPerPeriod),
+    new Decimal(0),
+  );
+  if (
+    !Number.isSafeInteger(input.periodSeconds) ||
+    input.periodSeconds < SELF_SERVE_LIMITS.minPeriodSeconds ||
+    input.periodSeconds > SELF_SERVE_LIMITS.maxPeriodSeconds
+  ) {
+    throw invalidBatch(
+      `Period must be between ${SELF_SERVE_LIMITS.minPeriodSeconds} seconds and ${SELF_SERVE_LIMITS.maxPeriodSeconds / 86_400} days`,
+    );
+  }
+  const start = input.startTime.getTime();
+  const now = input.now.getTime();
+  if (start < now - SELF_SERVE_LIMITS.maxStartSkewMs) {
+    throw invalidBatch('Start time must not be in the past');
+  }
+  if (start > now + SELF_SERVE_LIMITS.maxStartAheadMs) {
+    throw invalidBatch('Start time must be within the next 30 days');
+  }
+  if (!input.endTime) {
+    throw invalidBatch('A batch stream needs an end time');
+  }
+  const span = input.endTime.getTime() - start;
+  const periods = span / (input.periodSeconds * 1000);
+  if (!Number.isInteger(periods) || periods < 1 || periods > SELF_SERVE_LIMITS.maxPeriods) {
+    throw invalidBatch(
+      `The schedule must cover a whole number of periods between 1 and ${SELF_SERVE_LIMITS.maxPeriods}`,
+    );
+  }
+  return {
+    payerAccount: { owner: input.caller, id: '' },
+    legs,
+    grossAmountPerPeriod,
+    periods,
+  };
+}
+
+export function selfServeStreamId(payer: string, idempotencyKey: string): string {
+  const hex = createHash('sha256').update(`batch-stream|${payer}|${idempotencyKey}`).digest('hex');
+  const variant = ((parseInt(hex[16]!, 16) & 0x3) | 0x8).toString(16);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+function trimDecimal(value: Decimal): string {
+  return value.toFixed(10).replace(/\.?0+$/, '');
+}
+
+export function projectDistributionFor(
+  record: DistributionRecordView,
+  party: string,
+  fullAccess: boolean,
+): Record<string, unknown> {
+  if (fullAccess || record.payerAccount.owner === party) {
+    return { ...record, viewerRole: record.payerAccount.owner === party ? 'payer' : 'operator' };
+  }
+  const ownLegs = record.legs.filter((leg) => leg.receiver.owner === party);
+  const perPeriod = ownLegs.reduce(
+    (sum, leg) =>
+      leg.rule.type === 'fixed'
+        ? sum.plus(leg.rule.amountPerPeriod)
+        : sum.plus(new Decimal(record.grossAmountPerPeriod).times(leg.rule.basisPoints).div(10_000)),
+    new Decimal(0),
+  );
+  const settled = ownLegs.reduce(
+    (sum, leg) =>
+      leg.rule.type === 'fixed'
+        ? sum.plus(new Decimal(leg.rule.amountPerPeriod).times(record.settlementCount))
+        : sum.plus(new Decimal(record.totalGrossSettled).times(leg.rule.basisPoints).div(10_000)),
+    new Decimal(0),
+  );
+  return {
+    contractId: record.contractId,
+    streamId: record.streamId,
+    operator: record.operator,
+    payerAccount: { owner: record.payerAccount.owner, provider: null, id: '' },
+    instrumentId: record.instrumentId,
+    periodSeconds: record.periodSeconds,
+    startTime: record.startTime,
+    endTime: record.endTime,
+    fundingMode: record.fundingMode,
+    status: record.status,
+    settlementCount: record.settlementCount,
+    currentSettlementDeadline: record.currentSettlementDeadline,
+    legs: ownLegs.map((leg) => ({ legId: leg.legId, receiver: leg.receiver, rule: leg.rule })),
+    recipientAuthorizations: record.recipientAuthorizations
+      .filter((authorization) => authorization.receiver.owner === party)
+      .map((authorization) => ({
+        receiver: authorization.receiver,
+        authorizationId: authorization.authorizationId,
+      })),
+    ownAmountPerPeriod: trimDecimal(perPeriod),
+    ownSettledTotal: trimDecimal(settled),
+    viewerRole: 'recipient',
+  };
 }

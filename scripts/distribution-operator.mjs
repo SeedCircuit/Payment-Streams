@@ -335,6 +335,10 @@ async function settleIfDue(rec) {
   const period = rec.settlementCount + 1;
   const updateId = await submit(OPERATOR, prepared.json, `${rec.streamId}-settle-${period}`);
   log(`${rec.streamId}: period ${period} settled (update ${updateId})`);
+  if (CRASH_AFTER_SUBMIT) {
+    log(`${rec.streamId}: exiting before record-settlement (--crash-after-submit)`);
+    process.exit(3);
+  }
   const body = { grossAmount: rec.grossAmountPerPeriod, settlementId: updateId, settledAt: prepared.json.settledAt };
   const remaining = units(rec.totalFunded) - units(rec.totalGrossSettled) - units(rec.grossAmountPerPeriod);
   if (remaining > 0n) {
@@ -356,11 +360,27 @@ async function settleIfDue(rec) {
   return 'settled';
 }
 
+const RECONCILED_STATUSES = new Set(['AwaitingRecipients', 'DistributionActive', 'DistributionPaused']);
+
+async function reconcile(rec) {
+  if (!RECONCILED_STATUSES.has(rec.status) || !rec.currentAllocationCid) return 'idle';
+  const res = await proxy('POST', `/api/distributions/${rec.contractId}/reconcile`, {}, SERVICE_TOKEN);
+  if (res.status !== 200) {
+    log(`${rec.streamId}: reconcile HTTP ${res.status} ${res.json?.reason ?? ''} ${res.json?.error ?? ''}`.trim());
+    return 'blocked';
+  }
+  if (res.json.state === 'recorded') log(`${rec.streamId}: recovered settlement ${res.json.settlementUpdateId}`);
+  if (res.json.state === 'released') log(`${rec.streamId}: allocations released (${res.json.reason}); batch cancelled`);
+  return res.json.state;
+}
+
 async function tick(only) {
   const all = (await records()).filter((rec) => rec.operator === OPERATOR && (!only || rec.streamId === only));
   const live = all.length ? await allocations() : [];
   for (const rec of all) {
     try {
+      const state = await reconcile(rec);
+      if (state !== 'idle' && state !== 'live') continue;
       if (rec.status === 'AwaitingFunding') await recordFundingSeen(rec, live);
       else if (rec.status === 'AwaitingRecipients') await recordAuthorizations(rec, live);
       else if (rec.status === 'DistributionActive') await settleIfDue(rec);
@@ -368,6 +388,12 @@ async function tick(only) {
       log(`${rec.streamId}: ${err.message}`);
     }
   }
+}
+
+async function cancel(streamId) {
+  const rec = await record(streamId);
+  const result = await proxyOk('POST', `/api/distributions/${rec.contractId}/cancel`, {}, need('PROXY_SERVICE_TOKEN', SERVICE_TOKEN), 'cancel');
+  log(`${streamId}: released ${result.released.length} allocation(s); batch cancelled (update ${result.updateId})`);
 }
 
 async function run(flags) {
@@ -396,14 +422,16 @@ async function status(streamId) {
 }
 
 const [command, ...rest] = process.argv.slice(2);
-const { positional, flags } = parseArgs(rest);
+const { positional, flags } = parseArgs(rest.filter((arg) => arg !== '--crash-after-submit'));
+const CRASH_AFTER_SUBMIT = rest.includes('--crash-after-submit');
 try {
   if (command === 'create') await create(positional[0]);
   else if (command === 'fund') await fund(need('streamId', positional[0]), flags);
   else if (command === 'authorize') await authorize(need('streamId', positional[0]), flags);
   else if (command === 'run') await run(flags);
   else if (command === 'status') await status(positional[0]);
-  else fail('usage: distribution-operator.mjs <create|fund|authorize|run|status> ...');
+  else if (command === 'cancel') await cancel(need('streamId', positional[0]));
+  else fail('usage: distribution-operator.mjs <create|fund|authorize|run|status|cancel> ...');
 } catch (err) {
   fail(err.message);
 }
