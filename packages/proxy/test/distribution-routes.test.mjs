@@ -94,9 +94,9 @@ function json(res, status, body) {
 
 function handleSubmit(body) {
   const updateId = `update-${++ledger.counter}`;
-  for (const command of body.commands ?? []) {
+  for (const [index, command] of (body.commands ?? []).entries()) {
     if (command.CreateCommand) {
-      const cid = `record-${ledger.counter}`;
+      const cid = index === 0 ? `record-${ledger.counter}` : `record-${ledger.counter}-${index}`;
       ledger.records.set(cid, { ...command.CreateCommand.createArguments });
       ledger.log.push({ kind: 'create', cid, args: command.CreateCommand.createArguments });
       continue;
@@ -117,13 +117,48 @@ function handleSubmit(body) {
     if (exercise.choice === 'RecordDistributionSettlement') {
       const previous = ledger.records.get(exercise.contractId);
       ledger.records.delete(exercise.contractId);
+      const settled = Number(previous.totalGrossSettled ?? 0) + Number(exercise.choiceArgument.grossAmount ?? 0);
       ledger.records.set(`${exercise.contractId}-s${ledger.counter}`, {
         ...previous,
         settlementCount: String(Number(previous.settlementCount) + 1),
+        totalGrossSettled: settled.toFixed(10),
+        settlementIds: [exercise.choiceArgument.settlementId, ...(previous.settlementIds ?? [])],
         currentAllocationCid: exercise.choiceArgument.newAllocationCid ?? null,
         recipientAuthorizations: exercise.choiceArgument.newRecipientAuthorizations ?? [],
       });
     }
+    const evolve = (patch) => {
+      const previous = ledger.records.get(exercise.contractId);
+      ledger.records.delete(exercise.contractId);
+      ledger.records.set(`${exercise.contractId}-v${ledger.counter}`, { ...previous, ...patch(previous) });
+    };
+    if (exercise.choice === 'RecordDistributionFunding') {
+      evolve((previous) => ({
+        status: 'AwaitingRecipients',
+        fundingCount: String(Number(previous.fundingCount) + 1),
+        totalFunded: (Number(previous.totalFunded) + Number(exercise.choiceArgument.amount)).toFixed(10),
+        lastFundingId: exercise.choiceArgument.fundingId,
+        fundingIds: [exercise.choiceArgument.fundingId, ...(previous.fundingIds ?? [])],
+        currentAllocationCid: exercise.choiceArgument.allocationCid,
+        currentSettlementDeadline: exercise.choiceArgument.settlementDeadline,
+      }));
+    }
+    if (exercise.choice === 'RecordDistributionRecipientAuthorization') {
+      evolve((previous) => ({
+        recipientAuthorizations: [
+          ...previous.recipientAuthorizations,
+          {
+            receiver: exercise.choiceArgument.receiver,
+            authorizationId: exercise.choiceArgument.authorizationId,
+            allocationCid: exercise.choiceArgument.allocationCid,
+          },
+        ],
+      }));
+    }
+    if (exercise.choice === 'ActivateDistribution' || exercise.choice === 'ResumeDistribution') {
+      evolve(() => ({ status: 'DistributionActive' }));
+    }
+    if (exercise.choice === 'PauseDistribution') evolve(() => ({ status: 'DistributionPaused' }));
     if (exercise.choice === 'CancelDistribution') {
       ledger.records.get(exercise.contractId).status = 'DistributionCancelled';
     }
@@ -161,6 +196,10 @@ function handleLedger(req, res, body) {
   if (req.url === '/v2/updates/update-by-offset') {
     const update = ledger.updates.get(String(body.offset));
     return update ? json(res, 200, update) : json(res, 404, { code: 'NOT_FOUND' });
+  }
+  if (req.url === '/registry/allocation-instruction/v2/allocation-factory' || req.url === '/registry/allocation/v2/settlement-factory') {
+    ledger.log.push({ kind: 'factory', url: req.url, args: body.choiceArguments });
+    return json(res, 200, { factoryId: 'factory-1', choiceContext: { choiceContextData: { values: {} }, disclosedContracts: [] } });
   }
   if (req.url?.startsWith('/registry/allocations/v2/')) {
     ledger.log.push({ kind: 'registry', url: req.url });
@@ -334,12 +373,15 @@ test('creates a batch with server-computed totals and fixed leg ids', async () =
   assert.equal(res.status, 201, JSON.stringify(res.body));
   assert.equal(res.body.name, 'December engineering payroll');
   assert.equal(res.body.periods, 2);
-  firstStreamId = res.body.streamId;
-  const [created] = creates();
-  assert.equal(created.args.streamId, firstStreamId);
-  assert.equal(created.args.grossAmountPerPeriod, '0.7500000000');
-  assert.equal(created.args.payerAccount.owner, PAYER);
-  assert.deepEqual(created.args.legs.map((leg) => leg.legId), ['r1', 'r2']);
+  firstStreamId = res.body.batchId;
+  assert.equal(res.body.streamId, firstStreamId);
+  const created = creates();
+  assert.equal(created.length, 2);
+  assert.deepEqual(created.map((entry) => entry.args.streamId), [`${firstStreamId}.r1`, `${firstStreamId}.r2`]);
+  assert.deepEqual(created.map((entry) => entry.args.grossAmountPerPeriod), ['0.2500000000', '0.5000000000']);
+  assert.ok(created.every((entry) => entry.args.payerAccount.owner === PAYER && entry.args.legs.length === 1));
+  assert.deepEqual(created.map((entry) => entry.args.legs[0].legId), ['r1', 'r2']);
+  assert.deepEqual(res.body.members.map((member) => member.receiver), [ALICE, BOB]);
 });
 
 test('an idempotent retry returns the same batch without creating again', async () => {
@@ -351,8 +393,10 @@ test('an idempotent retry returns the same batch without creating again', async 
   assert.equal(res.status, 200);
   assert.equal(res.body.streamId, firstStreamId);
   assert.equal(res.body.existing, true);
+  assert.equal(res.body.batchId, firstStreamId);
+  assert.equal(res.body.members.length, 2);
   assert.equal(res.body.name, 'December engineering payroll');
-  assert.equal(creates().length, 1);
+  assert.equal(creates().length, 2);
 });
 
 test('reusing an idempotency key with different terms is a conflict', async () => {
@@ -372,7 +416,7 @@ test('reusing an idempotency key with different terms is a conflict', async () =
     assert.equal(res.status, 409, JSON.stringify(res.body));
     assert.equal(res.body.reason, 'idempotency_key_reused');
   }
-  assert.equal(creates().length, 1);
+  assert.equal(creates().length, 2);
 });
 
 test('names are validated and shown to payer and recipients', async () => {
@@ -381,10 +425,13 @@ test('names are validated and shown to payer and recipients', async () => {
     assert.equal(res.status, 400, JSON.stringify(res.body));
     assert.equal(res.body.reason, 'invalid_batch_stream');
   }
-  const forPayer = await call('GET', `/api/distributions?streamId=${firstStreamId}`, { party: PAYER });
+  const forPayer = await call('GET', `/api/distributions?streamId=${firstStreamId}.r2`, { party: PAYER });
   assert.equal(forPayer.body[0].name, 'December engineering payroll');
-  const forRecipient = await call('GET', `/api/distributions?streamId=${firstStreamId}`, { party: ALICE });
+  assert.equal(forPayer.body[0].batchId, firstStreamId);
+  const forRecipient = await call('GET', `/api/distributions?streamId=${firstStreamId}.r1`, { party: ALICE });
   assert.equal(forRecipient.body[0].name, 'December engineering payroll');
+  const notTheirs = await call('GET', `/api/distributions?streamId=${firstStreamId}.r2`, { party: ALICE });
+  assert.deepEqual(notTheirs.body, []);
 });
 
 test('limits unfunded batches per payer', async () => {
@@ -740,4 +787,339 @@ test('record-settlement rejects a settlement that differs from the batch or the 
     assert.ok(JSON.stringify(res.body).includes(expected), `${cid}: ${JSON.stringify(res.body)}`);
     assert.ok(!ledger.log.slice(mark).some((entry) => entry.choice === 'RecordDistributionSettlement'));
   }
+});
+
+function seedMember(cid, batchId, legId, receiver, amount, { periods = 2, settled = 0, status = 'DistributionActive', authorized = true, startOffsetMs = -3_600_000 } = {}) {
+  const streamId = `${batchId}.${legId}`;
+  const fundingId = `${batchId}:funding:1`;
+  const funded = status === 'AwaitingFunding' ? 0 : Number(amount) * periods;
+  ledger.records.set(cid, {
+    streamId,
+    operator: OPERATOR,
+    payerAccount: { owner: PAYER, provider: null, id: '' },
+    instrumentId: CC,
+    grossAmountPerPeriod: Number(amount).toFixed(10),
+    periodSeconds: '600',
+    startTime: new Date(Date.now() + startOffsetMs).toISOString(),
+    endTime: new Date(Date.now() + startOffsetMs + periods * 600_000).toISOString(),
+    legs: [{ legId, receiver: { owner: receiver, provider: null, id: '' }, rule: { tag: 'FixedAmountPerPeriod', value: { amount: Number(amount).toFixed(10) } } }],
+    fundingMode: 'EscrowFunding',
+    totalFunded: funded.toFixed(10),
+    totalGrossSettled: (Number(amount) * settled).toFixed(10),
+    fundingCount: status === 'AwaitingFunding' ? '0' : '1',
+    settlementCount: String(settled),
+    currentAllocationCid: status === 'AwaitingFunding' ? null : `${batchId}-head`,
+    originalAllocationId: null,
+    lastFundingId: status === 'AwaitingFunding' ? null : fundingId,
+    lastSettlementId: null,
+    fundingIds: status === 'AwaitingFunding' ? [] : [fundingId],
+    settlementIds: [],
+    recipientAuthorizations: authorized
+      ? [{ receiver: { owner: receiver, provider: null, id: '' }, authorizationId: `${streamId}:receiver`, allocationCid: `${cid}-alloc` }]
+      : [],
+    recipientAuthorizationIds: authorized ? [`${streamId}:receiver`] : [],
+    currentSettlementDeadline: new Date(Date.now() + 86_400_000).toISOString(),
+    status,
+    observers: [],
+  });
+  if (authorized) seedBatchAllocation(`${cid}-alloc`, batchId, receiver, { memberStreamId: streamId });
+}
+
+function seedBatchAllocation(cid, batchId, authorizer, { reserved, memberStreamId, fundedPeriods, deadline } = {}) {
+  ledger.allocations.set(cid, {
+    contractId: cid,
+    interfaceViews: [
+      {
+        viewValue: {
+          settlement: { id: `${batchId}:funding:1`, meta: { values: { 'cantonstreams.dev/batch-id': batchId } } },
+          allocation: {
+            authorizer: { owner: authorizer },
+            nextIterationFunding: reserved ? { Amulet: reserved } : {},
+            settlementDeadline: deadline ?? new Date(Date.now() + 86_400_000).toISOString(),
+            meta: {
+              values: {
+                ...(memberStreamId ? { 'cantonstreams.dev/stream-id': memberStreamId } : {}),
+                ...(fundedPeriods ? { 'cantonstreams.dev/funded-periods': String(fundedPeriods) } : {}),
+              },
+            },
+          },
+        },
+      },
+    ],
+  });
+}
+
+function groupSettlement(updateId, batchId, legs, { periods, delivered = {}, payerNext = `${batchId}-head-next` } = {}) {
+  const allocations = [{ allocationCid: `${batchId}-head` }, ...legs.map((leg) => ({ allocationCid: leg.allocationCid }))];
+  const results = [
+    { output: { tag: 'AllocationResult_Settled', value: { nextIterationAllocationCid: payerNext } } },
+    ...legs.map((leg) => ({
+      output: { tag: 'AllocationResult_Settled', value: { nextIterationAllocationCid: leg.continues ? `${leg.allocationCid}-next` : null } },
+    })),
+  ];
+  const created = [
+    ...(payerNext ? [{ CreatedEvent: { contractId: payerNext, templateId: 'pkg:Splice.AmuletAllocationV2:AmuletAllocationV2', createArgument: {} } }] : []),
+    ...legs
+      .filter((leg) => leg.continues)
+      .map((leg) => ({ CreatedEvent: { contractId: `${leg.allocationCid}-next`, templateId: 'pkg:Splice.AmuletAllocationV2:AmuletAllocationV2', createArgument: {} } })),
+    ...legs.map((leg) => ({
+      CreatedEvent: {
+        contractId: `${updateId}-${leg.legId}-coin`,
+        templateId: 'pkg:Splice.Amulet:Amulet',
+        createArgument: { owner: leg.receiver, amount: { initialAmount: delivered[leg.legId] ?? leg.amount } },
+      },
+    })),
+  ];
+  return {
+    update: {
+      Transaction: {
+        value: {
+          updateId,
+          effectiveAt: new Date(Date.now() - 1000).toISOString(),
+          events: [
+            {
+              ExercisedEvent: {
+                contractId: 'factory-1',
+                choice: 'SettlementFactory_SettleBatch',
+                consuming: false,
+                choiceArgument: {
+                  settlement: { id: `${batchId}:funding:1`, meta: { values: { 'cantonstreams.dev/batch-id': batchId } } },
+                  transferLegs: legs.map((leg) => ({
+                    transferLegId: leg.legId,
+                    sender: { owner: PAYER },
+                    receiver: { owner: leg.receiver, id: '' },
+                    amount: leg.amount,
+                    instrumentId: 'Amulet',
+                    meta: { values: { 'cantonstreams.dev/stream-id': `${batchId}.${leg.legId}` } },
+                  })),
+                  allocations,
+                  extraArgs: {
+                    meta: {
+                      values: {
+                        'cantonstreams.dev/batch-id': batchId,
+                        'cantonstreams.dev/leg-periods': periods ?? legs.map((leg) => `${leg.legId}:${leg.sequence ?? 1}`).join(','),
+                      },
+                    },
+                  },
+                },
+                exerciseResult: { allocationSettleResults: results },
+              },
+            },
+            ...allocations.map((allocation) => ({ ExercisedEvent: { contractId: allocation.allocationCid, choice: 'Archive', consuming: true } })),
+            ...created,
+          ],
+        },
+      },
+    },
+  };
+}
+
+const memberOf = (streamId) => [...ledger.records.entries()].find(([, record]) => record.streamId === streamId);
+const lastFactory = (suffix) => ledger.log.filter((entry) => entry.kind === 'factory' && entry.url.endsWith(suffix)).at(-1);
+
+test('the payer funds a whole batch once and every recipient is recorded in one transaction', async () => {
+  const batchId = firstStreamId;
+  const deadline = new Date(Date.now() + 7 * 86_400_000).toISOString();
+  const stranger = await call('POST', `/api/batches/${batchId}/prepare-funding`, {
+    party: OTHER,
+    body: { settlementDeadline: deadline, inputHoldingCids: ['holding-1'] },
+  });
+  assert.equal(stranger.status, 403);
+  const prepared = await call('POST', `/api/batches/${batchId}/prepare-funding`, {
+    party: PAYER,
+    body: { settlementDeadline: deadline, inputHoldingCids: ['holding-1'] },
+  });
+  assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
+  assert.equal(prepared.body.periods, 2);
+  assert.equal(prepared.body.committedAmount, '1.5000000000');
+  assert.deepEqual(prepared.body.members.map((member) => member.amount), ['0.5000000000', '1.0000000000']);
+  const factory = lastFactory('/allocation-factory');
+  assert.equal(factory.args.settlement.meta.values['cantonstreams.dev/batch-id'], batchId);
+  assert.equal(factory.args.allocation.meta.values['cantonstreams.dev/funded-periods'], '2');
+  seedBatchAllocation('first-batch-head', batchId, PAYER, { reserved: '1.5', fundedPeriods: 2, deadline });
+  const mark = ledger.log.length;
+  const recorded = await call('POST', `/api/batches/${batchId}/record-funding`, { service: true, body: {} });
+  assert.equal(recorded.status, 200, JSON.stringify(recorded.body));
+  const fundings = exercisesSince(mark).filter((entry) => entry.choice === 'RecordDistributionFunding');
+  assert.deepEqual(fundings.map((entry) => entry.args.amount), ['0.5000000000', '1.0000000000']);
+  assert.equal(new Set(fundings.map((entry) => entry.commandId)).size, 1);
+  assert.ok(fundings.every((entry) => entry.args.allocationCid === 'first-batch-head'));
+  const [aliceCid] = memberOf(`${batchId}.r1`);
+  const auth = await call('POST', `/api/distributions/${aliceCid}/prepare-recipient-authorization`, {
+    party: ALICE,
+    body: { receiverAccount: { owner: ALICE, id: '' } },
+  });
+  assert.equal(auth.status, 200, JSON.stringify(auth.body));
+  assert.equal(auth.body.authorizationId, `${batchId}.r1:receiver`);
+  const authFactory = lastFactory('/allocation-factory');
+  assert.equal(authFactory.args.settlement.meta.values['cantonstreams.dev/batch-id'], batchId);
+  assert.equal(authFactory.args.settlement.id, `${batchId}:funding:1`);
+  assert.equal(authFactory.args.allocation.transferLegSides[0].meta.values['cantonstreams.dev/stream-id'], `${batchId}.r1`);
+});
+
+test('a batch pays recipients who authorized without waiting for the others', async () => {
+  seedMember('bp-1', 'b-pay', 'r1', ALICE, '5');
+  seedMember('bp-2', 'b-pay', 'r2', BOB, '7', { status: 'AwaitingRecipients', authorized: false });
+  seedBatchAllocation('b-pay-head', 'b-pay', PAYER, { reserved: '24' });
+  const [legacyCid] = memberOf('b-pay.r1');
+  const legacy = await call('POST', `/api/distributions/${legacyCid}/prepare-settlement`, { service: true, body: {} });
+  assert.equal(legacy.status, 409);
+  assert.equal(legacy.body.reason, 'use_batch_route');
+  const res = await call('POST', '/api/batches/b-pay/prepare-settlement', { service: true, body: {} });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body.payments.map((payment) => [payment.streamId, payment.sequence]), [['b-pay.r1', 1]]);
+  const args = lastFactory('/settlement-factory').args;
+  assert.equal(args.transferLegs.length, 1);
+  assert.equal(args.transferLegs[0].receiver.owner, ALICE);
+  assert.equal(args.transferLegs[0].meta.values['cantonstreams.dev/stream-id'], 'b-pay.r1');
+  assert.equal(args.allocations[0].allocationCid, 'b-pay-head');
+  assert.deepEqual(args.allocations[0].nextIterationFunding, { Amulet: '19.0000000000' });
+  assert.equal(args.allocations[1].allocationCid, 'bp-1-alloc');
+  assert.deepEqual(args.allocations[1].nextIterationFunding, {});
+  assert.equal(args.extraArgs.meta.values['cantonstreams.dev/leg-periods'], 'r1:1');
+});
+
+test('a batch settlement is recorded per recipient only after the ledger proves it', async () => {
+  const leg = { legId: 'r1', receiver: ALICE, amount: '5', allocationCid: 'bp-1-alloc', continues: true };
+  const cases = [
+    ['bad-amount', groupSettlement('upd-b-pay-x1', 'b-pay', [{ ...leg, amount: '6' }]), 'leg_mismatch'],
+    ['bad-holding', groupSettlement('upd-b-pay-x2', 'b-pay', [leg], { delivered: { r1: '4' } }), 'holding_mismatch'],
+    ['bad-period', groupSettlement('upd-b-pay-x3', 'b-pay', [leg], { periods: 'r1:2' }), 'sequence_mismatch'],
+    ['bad-roll', groupSettlement('upd-b-pay-x4', 'b-pay', [{ ...leg, continues: false }]), 'replacement_mismatch'],
+  ];
+  for (const [key, update, check] of cases) {
+    ledger.updates.set(key, update);
+    const res = await call('POST', '/api/batches/b-pay/record-settlement', {
+      service: true,
+      body: { settlementId: update.update.Transaction.value.updateId },
+    });
+    assert.equal(res.status, 409, key);
+    assert.equal(res.body.reason, 'settlement_unverified');
+    assert.match(res.body.error, new RegExp(check));
+  }
+  ledger.updates.set('good', groupSettlement('upd-b-pay-1', 'b-pay', [leg]));
+  const mark = ledger.log.length;
+  const res = await call('POST', '/api/batches/b-pay/record-settlement', { service: true, body: { settlementId: 'upd-b-pay-1' } });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body.recorded, ['b-pay.r1']);
+  const [recorded] = exercisesSince(mark).filter((entry) => entry.choice === 'RecordDistributionSettlement');
+  assert.equal(recorded.args.newAllocationCid, 'b-pay-head-next');
+  assert.equal(recorded.args.newRecipientAuthorizations[0].allocationCid, 'bp-1-alloc-next');
+  assert.equal(recorded.args.expectedSequence, '1');
+  const again = await call('POST', '/api/batches/b-pay/record-settlement', { service: true, body: { settlementId: 'upd-b-pay-1' } });
+  assert.deepEqual(again.body.recorded, []);
+  assert.deepEqual(again.body.skipped, ['b-pay.r1']);
+  assert.equal(memberOf('b-pay.r2')[1].status, 'AwaitingRecipients');
+});
+
+test('the payer can stop one recipient; the last one stopped refunds the reserve at once', async () => {
+  seedMember('bs-1', 'b-stop', 'r1', ALICE, '5');
+  seedMember('bs-2', 'b-stop', 'r2', BOB, '7', { status: 'AwaitingRecipients', authorized: false });
+  seedBatchAllocation('b-stop-head', 'b-stop', PAYER, { reserved: '24' });
+  const [bobCid] = memberOf('b-stop.r2');
+  const byRecipient = await call('POST', `/api/distributions/${bobCid}/cancel`, { party: BOB, body: {} });
+  assert.equal(byRecipient.status, 403);
+  const mark = ledger.log.length;
+  const first = await call('POST', `/api/distributions/${bobCid}/cancel`, { party: PAYER, body: {} });
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.equal(first.body.refund, 'next_payment');
+  assert.equal(memberOf('b-stop.r2')[1].status, 'DistributionCancelled');
+  assert.ok(ledger.allocations.has('b-stop-head'));
+  assert.equal(memberOf('b-stop.r1')[1].status, 'DistributionActive');
+  const [aliceCid] = memberOf('b-stop.r1');
+  const second = await call('POST', `/api/distributions/${aliceCid}/cancel`, { party: PAYER, body: {} });
+  assert.equal(second.status, 200, JSON.stringify(second.body));
+  assert.equal(second.body.refund, 'now');
+  const cancelled = exercisesSince(mark).filter((entry) => entry.choice === 'Allocation_Cancel').map((entry) => entry.contractId);
+  assert.deepEqual(cancelled.sort(), ['b-stop-head', 'bs-1-alloc']);
+  assert.equal(ledger.allocations.has('b-stop-head'), false);
+});
+
+test('the payer can pause and resume one recipient', async () => {
+  seedMember('bq-1', 'b-pause', 'r1', ALICE, '5');
+  seedMember('bq-2', 'b-pause', 'r2', BOB, '7');
+  seedBatchAllocation('b-pause-head', 'b-pause', PAYER, { reserved: '24' });
+  let [cid] = memberOf('b-pause.r1');
+  assert.equal((await call('POST', `/api/distributions/${cid}/pause`, { party: ALICE, body: {} })).status, 403);
+  const paused = await call('POST', `/api/distributions/${cid}/pause`, { party: PAYER, body: {} });
+  assert.equal(paused.status, 200, JSON.stringify(paused.body));
+  assert.equal(memberOf('b-pause.r1')[1].status, 'DistributionPaused');
+  assert.equal(memberOf('b-pause.r2')[1].status, 'DistributionActive');
+  const plan = await call('POST', '/api/batches/b-pause/prepare-settlement', { service: true, body: {} });
+  assert.deepEqual(plan.body.payments.map((payment) => payment.streamId), ['b-pause.r2']);
+  assert.deepEqual(lastFactory('/settlement-factory').args.allocations[0].nextIterationFunding, { Amulet: '17.0000000000' });
+  [cid] = memberOf('b-pause.r1');
+  assert.equal((await call('POST', `/api/distributions/${cid}/pause`, { party: PAYER, body: {} })).status, 409);
+  assert.equal((await call('POST', `/api/distributions/${cid}/resume`, { party: PAYER, body: {} })).status, 200);
+  assert.equal(memberOf('b-pause.r1')[1].status, 'DistributionActive');
+  const all = await call('POST', '/api/batches/b-pause/state', { party: PAYER, body: { action: 'pause' } });
+  assert.deepEqual(all.body.updated.sort(), ['b-pause.r1', 'b-pause.r2']);
+});
+
+test('changing one recipient amount replaces it within the reserve', async () => {
+  seedMember('bc-1', 'b-chg', 'r1', ALICE, '5', { periods: 4, settled: 1 });
+  seedMember('bc-2', 'b-chg', 'r2', BOB, '7', { periods: 4, settled: 1 });
+  seedBatchAllocation('b-chg-head', 'b-chg', PAYER, { reserved: '36' });
+  const [aliceCid, alice] = memberOf('b-chg.r1');
+  const tooMuch = await call('POST', `/api/distributions/${aliceCid}/change-amount`, { party: PAYER, body: { amountPerPeriod: '6' } });
+  assert.equal(tooMuch.status, 409);
+  assert.equal(tooMuch.body.reason, 'insufficient_reserve');
+  const mark = ledger.log.length;
+  const res = await call('POST', `/api/distributions/${aliceCid}/change-amount`, { party: PAYER, body: { amountPerPeriod: '4' } });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.equal(res.body.newStreamId, 'b-chg.r1-2');
+  assert.equal(res.body.periods, 3);
+  assert.equal(res.body.startTime, new Date(Date.parse(alice.startTime) + 600_000).toISOString());
+  const created = ledger.log.slice(mark).find((entry) => entry.kind === 'create');
+  assert.equal(created.args.grossAmountPerPeriod, '4.0000000000');
+  assert.equal(created.args.legs[0].legId, 'r1-2');
+  const exercises = exercisesSince(mark);
+  const cancel = exercises.find((entry) => entry.choice === 'CancelDistribution');
+  assert.equal(cancel.contractId, aliceCid);
+  assert.equal(cancel.commandId, created && exercises.find((entry) => entry.choice === 'CancelDistribution').commandId);
+  assert.ok(exercises.some((entry) => entry.choice === 'Allocation_Cancel' && entry.contractId === 'bc-1-alloc'));
+  const funding = exercises.find((entry) => entry.choice === 'RecordDistributionFunding');
+  assert.equal(funding.args.amount, '12.0000000000');
+  assert.equal(funding.args.allocationCid, 'b-chg-head');
+  const listed = await call('GET', '/api/distributions', { party: PAYER });
+  const old = listed.body.find((record) => record.streamId === 'b-chg.r1');
+  const replacement = listed.body.find((record) => record.streamId === 'b-chg.r1-2');
+  assert.equal(old.replacedBy, 'b-chg.r1-2');
+  assert.equal(replacement.replaces, 'b-chg.r1');
+  assert.equal(replacement.status, 'AwaitingRecipients');
+});
+
+test('reconcile records a batch payment that committed but was never recorded', async () => {
+  seedMember('br-1', 'b-rec', 'r1', ALICE, '5');
+  seedMember('br-2', 'b-rec', 'r2', BOB, '7');
+  seedBatchAllocation('b-rec-head-next', 'b-rec', PAYER, { reserved: '14' });
+  ledger.allocations.delete('br-1-alloc');
+  ledger.allocations.delete('br-2-alloc');
+  ledger.fates.set('br-1-alloc', 'archived');
+  ledger.fates.set('br-2-alloc', 'archived');
+  const legs = [
+    { legId: 'r1', receiver: ALICE, amount: '5', allocationCid: 'br-1-alloc', continues: true },
+    { legId: 'r2', receiver: BOB, amount: '7', allocationCid: 'br-2-alloc', continues: true },
+  ];
+  ledger.updates.set('42', groupSettlement('upd-b-rec-1', 'b-rec', legs));
+  const res = await call('POST', '/api/batches/b-rec/reconcile', { service: true, body: {} });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body.recorded.sort(), ['b-rec.r1', 'b-rec.r2']);
+  assert.equal(memberOf('b-rec.r1')[1].settlementCount, '1');
+  assert.equal(memberOf('b-rec.r2')[1].currentAllocationCid, 'b-rec-head-next');
+  ledger.fates.delete('br-1-alloc');
+  ledger.fates.delete('br-2-alloc');
+});
+
+test('cancelling a batch releases every allocation and closes every recipient', async () => {
+  seedMember('bx-1', 'b-cancel', 'r1', ALICE, '5');
+  seedMember('bx-2', 'b-cancel', 'r2', BOB, '7', { status: 'AwaitingRecipients', authorized: false });
+  seedBatchAllocation('b-cancel-head', 'b-cancel', PAYER, { reserved: '24' });
+  assert.equal((await call('POST', '/api/batches/b-cancel/cancel', { party: ALICE, body: {} })).status, 403);
+  const res = await call('POST', '/api/batches/b-cancel/cancel', { party: PAYER, body: {} });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body.released.sort(), ['b-cancel-head', 'bx-1-alloc']);
+  assert.deepEqual(res.body.cancelled.sort(), ['b-cancel.r1', 'b-cancel.r2']);
+  assert.equal(memberOf('b-cancel.r1')[1].status, 'DistributionCancelled');
+  assert.equal(memberOf('b-cancel.r2')[1].status, 'DistributionCancelled');
 });

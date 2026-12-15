@@ -4,6 +4,7 @@ import Decimal from 'decimal.js';
 import {
   buildDistributionAllocationFactoryPlan,
   buildDistributionRecipientAllocationFactoryPlan,
+  buildDistributionGroupSettlementPlan,
   buildDistributionSettlementFactoryPlan,
   calculateDistributionAmounts,
   fetchAllocationFactory,
@@ -13,6 +14,7 @@ import {
   type AllocationSettlementInfo,
   type DisclosedContract,
   type DistributionFundingMode,
+  type DistributionGroupSettlementMember,
   type DistributionLeg,
   type DistributionRecipientAuthorization,
   type InstrumentIdV2,
@@ -447,6 +449,138 @@ export async function prepareDistributionSettlement(
       legId: leg.legId,
       amount: leg.amount.toFixed(10),
     })),
+  };
+}
+
+export interface PrepareDistributionGroupSettlementInput {
+  readonly payerAccount: AccountV2 & { readonly owner: string };
+  readonly instrumentId: InstrumentIdV2;
+  readonly settlement: AllocationSettlementInfo;
+  readonly payerAllocationCid: string;
+  readonly payerNextIterationFunding?: NextIterationFunding['amounts'] | undefined;
+  readonly members: ReadonlyArray<DistributionGroupSettlementMember>;
+  readonly registryApiUrl: string;
+  readonly settlementFactoryInterfaceId: string;
+  readonly registryToken?: string | undefined;
+  readonly meta?: Readonly<Record<string, string>> | undefined;
+}
+
+export async function prepareDistributionGroupSettlement(
+  input: PrepareDistributionGroupSettlementInput,
+): Promise<PreparedDistributionSettlement> {
+  const plan = (choiceContextValues?: Readonly<Record<string, unknown>>) =>
+    buildDistributionGroupSettlementPlan({
+      payerAccount: input.payerAccount,
+      instrumentId: input.instrumentId,
+      settlement: input.settlement,
+      payerAllocationCid: input.payerAllocationCid,
+      payerNextIterationFunding: input.payerNextIterationFunding,
+      members: input.members,
+      choiceContextValues,
+      meta: input.meta,
+    });
+  const factory = await fetchSettlementFactory(
+    input.registryApiUrl,
+    { choiceArguments: plan().choiceArguments },
+    input.registryToken ? { token: input.registryToken } : undefined,
+  );
+  const finalPlan = plan(factory.choiceContext.values);
+  return {
+    factoryId: factory.factoryId,
+    command: {
+      ExerciseCommand: {
+        templateId: input.settlementFactoryInterfaceId,
+        contractId: factory.factoryId,
+        choice: 'SettlementFactory_SettleBatch',
+        choiceArgument: finalPlan.choiceArguments,
+      },
+    },
+    disclosedContracts: factory.choiceContext.disclosedContracts ?? [],
+    settlementLegs: finalPlan.settlementLegs.map((leg) => ({
+      legId: leg.legId,
+      amount: leg.amount.toFixed(10),
+    })),
+  };
+}
+
+export interface RecordChoice {
+  readonly contractId: string;
+  readonly choice: string;
+  readonly argument: Record<string, unknown>;
+}
+
+export async function submitRecordChoicesViaJson(
+  tag: string,
+  operator: string,
+  choices: ReadonlyArray<RecordChoice>,
+  commandId?: string,
+): Promise<{ updateId: string }> {
+  const response = await submitViaJson(
+    tag,
+    [operator],
+    choices.map((entry) => exerciseCommand(DISTRIBUTION_STREAM_TID, entry.contractId, entry.choice, entry.argument)),
+    commandId ? { commandId } : {},
+  );
+  const updateId = updateIdOf(response);
+  if (!updateId) throw new Error(`${tag} submitted but the ledger returned no updateId`);
+  return { updateId };
+}
+
+export async function createDistributionsViaJson(
+  inputs: ReadonlyArray<CreateDistributionInput>,
+  commandId?: string,
+): Promise<{ updateId: string }> {
+  const response = await submitViaJson(
+    'distribution-create',
+    [inputs[0]!.operator],
+    inputs.map((input) => createCommand(DISTRIBUTION_STREAM_TID, buildDistributionCreateArguments(input))),
+    commandId ? { commandId } : {},
+  );
+  const updateId = updateIdOf(response);
+  if (!updateId) throw new Error('Distribution create submitted but the ledger returned no updateId');
+  return { updateId };
+}
+
+export function fundingArgument(input: {
+  readonly amount: Decimal.Value;
+  readonly fundingId: string;
+  readonly allocationCid: string;
+  readonly settlementDeadline: Date;
+  readonly expectedSequence: number;
+}): Record<string, unknown> {
+  return {
+    amount: dec(input.amount),
+    fundingId: input.fundingId,
+    allocationCid: input.allocationCid,
+    originalAllocationCid: null,
+    settlementDeadline: input.settlementDeadline.toISOString(),
+    expectedSequence: String(input.expectedSequence),
+  };
+}
+
+export function settlementArgument(input: {
+  readonly grossAmount: Decimal.Value;
+  readonly grossAmountPerPeriod: Decimal.Value;
+  readonly legs: ReadonlyArray<DistributionLeg>;
+  readonly settlementId: string;
+  readonly settledAt: Date;
+  readonly newAllocationCid?: string | undefined;
+  readonly newRecipientAuthorizations: ReadonlyArray<DistributionRecipientAuthorization>;
+  readonly expectedSequence: number;
+}): Record<string, unknown> {
+  const settledLegs = calculateDistributionAmounts(input.grossAmount, input.grossAmountPerPeriod, input.legs);
+  return {
+    grossAmount: dec(input.grossAmount),
+    settledLegs: settledLegs.map((leg) => ({ legId: leg.legId, amount: leg.amount.toFixed(10) })),
+    settlementId: input.settlementId,
+    settledAt: input.settledAt.toISOString(),
+    newAllocationCid: input.newAllocationCid ?? null,
+    newRecipientAuthorizations: input.newRecipientAuthorizations.map((authorization) => ({
+      receiver: accountToJson(authorization.receiver as AccountV2 & { readonly owner: string }),
+      authorizationId: authorization.authorizationId,
+      allocationCid: authorization.allocationCid,
+    })),
+    expectedSequence: String(input.expectedSequence),
   };
 }
 

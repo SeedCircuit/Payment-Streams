@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { createHash } from 'node:crypto';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 
 const env = (key, fallback = '') => String(process.env[key] ?? fallback).trim();
@@ -20,6 +21,8 @@ const log = (...parts) => console.log(new Date().toISOString().slice(0, 19), ...
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const hasRunway = (nif) => !!nif && typeof nif === 'object' && Object.keys(nif).length > 0;
 const accountKey = (account) => `${account.owner}|${account.id ?? ''}`;
+const MEMBER_ID = /^(.+)\.(r\d+(?:-\d+)?)$/;
+const batchOf = (rec) => (rec.legs?.length === 1 ? MEMBER_ID.exec(rec.streamId)?.[1] : undefined);
 
 function fail(message) {
   console.error(`error: ${message}`);
@@ -163,6 +166,8 @@ async function allocations(streamId) {
       return {
         cid: event.contractId,
         streamId: view.settlement?.meta?.values?.['cantonstreams.dev/stream-id'],
+        batchId: view.settlement?.meta?.values?.['cantonstreams.dev/batch-id'],
+        memberStreamId: view.allocation?.meta?.values?.['cantonstreams.dev/stream-id'],
         settlementId: view.settlement?.id,
         authorizer: view.allocation?.authorizer?.owner,
         nextIterationFunding: view.allocation?.nextIterationFunding,
@@ -257,6 +262,62 @@ async function fund(streamId, flags) {
     'record-funding',
   );
   log('funding recorded; waiting for recipients to authorize');
+}
+
+async function createBatch(file) {
+  const payload = JSON.parse(readFileSync(need('batch file', file), 'utf8'));
+  const result = await proxyOk('POST', '/api/distributions', payload, need('PARTY_TOKEN', PARTY_TOKEN), 'create batch');
+  log(`created batch ${result.batchId} with ${result.members.length} recipient(s)`);
+  for (const member of result.members) log(`  ${member.streamId} -> ${member.receiver.split('::')[0]}`);
+}
+
+async function fundBatch(batchId, flags) {
+  const members = await batchRecords(batchId);
+  if (members.length === 0) fail(`batch ${batchId} not found`);
+  const first = members[0];
+  const periods = flags.periods === undefined ? undefined : Number(flags.periods);
+  const scheduled = first.endTime
+    ? Math.floor((Date.parse(first.endTime) - Date.parse(first.startTime)) / (first.periodSeconds * 1000))
+    : 0;
+  const count = periods ?? scheduled;
+  const perPeriod = members
+    .filter((rec) => rec.status === 'AwaitingFunding' && rec.fundingCount === 0)
+    .reduce((sum, rec) => sum + units(rec.grossAmountPerPeriod), 0n);
+  const runway = perPeriod * BigInt(count);
+  const lastDue = Math.max(Date.now(), Date.parse(first.startTime)) + count * first.periodSeconds * 1000;
+  const deadline = flags.deadline || new Date(lastDue + Math.max(first.periodSeconds * 1000, 86_400_000)).toISOString();
+  const payer = first.payerAccount.owner;
+  const inputs = [];
+  let total = 0n;
+  for (const holding of (await holdingsFor(payer, first.instrumentId)).sort((a, b) => (b.amount > a.amount ? 1 : -1))) {
+    if (total >= runway) break;
+    inputs.push(holding.cid);
+    total += holding.amount;
+  }
+  if (total < runway) fail(`payer holds ${decimal(total)} unlocked ${first.instrumentId.id}; runway needs ${decimal(runway)}`);
+  const prepared = await proxyOk(
+    'POST',
+    `/api/batches/${batchId}/prepare-funding`,
+    { settlementDeadline: deadline, inputHoldingCids: inputs, ...(periods ? { periods } : {}) },
+    need('PARTY_TOKEN', PARTY_TOKEN),
+    'prepare batch funding',
+  );
+  const updateId = await submit(payer, prepared, `${batchId}-fund-1`);
+  log(`funded ${decimal(runway)} ${first.instrumentId.id} for ${prepared.periods} period(s) (update ${updateId}); \`run\` records it`);
+}
+
+async function memberAction(action, streamId, flags) {
+  const rec = await record(streamId);
+  const body = action === 'change-amount' ? { amountPerPeriod: need('--amount', flags.amount) } : {};
+  const route = action === 'stop' ? 'cancel' : action;
+  const result = await proxyOk(
+    'POST',
+    `/api/distributions/${rec.contractId}/${route}`,
+    body,
+    need('PROXY_SERVICE_TOKEN', SERVICE_TOKEN),
+    action,
+  );
+  log(`${streamId}: ${action} ${JSON.stringify(result)}`);
 }
 
 async function authorize(streamId, flags) {
@@ -361,6 +422,95 @@ async function reconcile(rec) {
 
 const QUIET_SETTLE_REASONS = new Set([undefined, 'settled', 'distribution_not_due']);
 
+const memberFinished = (rec) =>
+  rec.status === 'DistributionCancelled' ||
+  rec.status === 'DistributionCompleted' ||
+  (rec.status === 'AwaitingFunding' && Number(rec.totalFunded) > 0 && Number(rec.totalFunded) === Number(rec.totalGrossSettled));
+
+async function batchRecords(batchId) {
+  return (await records()).filter((rec) => batchOf(rec) === batchId);
+}
+
+async function tickBatch(batchId, members, live) {
+  if (members.every(memberFinished)) return 'idle';
+  const reconciled = await proxy('POST', `/api/batches/${batchId}/reconcile`, {}, SERVICE_TOKEN);
+  if (reconciled.status !== 200) {
+    log(`${batchId}: reconcile HTTP ${reconciled.status} ${reconciled.json?.reason ?? ''} ${reconciled.json?.error ?? ''}`.trim());
+    return 'reconcile_blocked';
+  }
+  const state = reconciled.json.state;
+  for (const streamId of reconciled.json.recorded ?? []) log(`${streamId}: recovered a committed payment`);
+  for (const streamId of reconciled.json.funded ?? []) log(`${streamId}: funded from the batch reserve`);
+  if (state === 'released') {
+    log(`${batchId}: funding released (${reconciled.json.reason}); batch cancelled`);
+    return 'released';
+  }
+  let current = state === 'idle' && !reconciled.json.funded ? members : await batchRecords(batchId);
+  const payer = current[0]?.payerAccount?.owner;
+  if (!current.some((rec) => rec.fundingCount > 0) && current.some((rec) => rec.status === 'AwaitingFunding')) {
+    const funding = live.find(
+      (a) => a.batchId === batchId && a.authorizer === payer && a.settlementId === `${batchId}:funding:1` && hasRunway(a.nextIterationFunding),
+    );
+    if (!funding) return 'awaiting_funding';
+    const recorded = await proxyOk(
+      'POST',
+      `/api/batches/${batchId}/record-funding`,
+      { allocationCid: funding.cid },
+      SERVICE_TOKEN,
+      'record-funding',
+    );
+    log(`${batchId}: recorded payer funding for ${recorded.members?.length ?? 0} recipient(s), ${recorded.periods} period(s)`);
+    current = await batchRecords(batchId);
+  }
+  for (const rec of current) {
+    if (rec.status !== 'AwaitingRecipients' || rec.recipientAuthorizations.length > 0) continue;
+    const receiver = rec.legs[0].receiver;
+    const allocation = live.find(
+      (a) =>
+        a.memberStreamId === rec.streamId &&
+        a.authorizer === receiver.owner &&
+        a.settlementId === rec.lastFundingId &&
+        !hasRunway(a.nextIterationFunding),
+    );
+    const authorizationId = allocation?.meta['cantonstreams.dev/recipient-authorization-id'];
+    if (!authorizationId) continue;
+    await proxyOk(
+      'POST',
+      `/api/distributions/${rec.contractId}/record-recipient-authorization`,
+      { receiverAccount: { owner: receiver.owner, id: receiver.id ?? '' }, authorizationId, allocationCid: allocation.cid },
+      SERVICE_TOKEN,
+      'record-recipient-authorization',
+    );
+    const authorized = await record(rec.streamId);
+    await proxyOk('POST', `/api/distributions/${authorized.contractId}/activate`, {}, SERVICE_TOKEN, 'activate');
+    log(`${rec.streamId}: ${receiver.owner.split('::')[0]} authorized; payments active`);
+  }
+  current = await batchRecords(batchId);
+  if (!current.some((rec) => rec.status === 'DistributionActive')) return 'idle';
+  const prepared = await proxy('POST', `/api/batches/${batchId}/prepare-settlement`, {}, SERVICE_TOKEN);
+  if (prepared.status !== 200) return prepared.json?.reason ?? `HTTP ${prepared.status}`;
+  const payments = prepared.json.payments ?? [];
+  const key = createHash('sha256')
+    .update(payments.map((p) => `${p.streamId}:${p.sequence}`).join('|'))
+    .digest('hex')
+    .slice(0, 32);
+  const updateId = await submit(OPERATOR, prepared.json, `${batchId}-settle-${key}`);
+  log(`${batchId}: paid ${payments.map((p) => `${p.legId}#${p.sequence}`).join(', ')} (update ${updateId})`);
+  if (CRASH_AFTER_SUBMIT) {
+    log(`${batchId}: exiting before record-settlement (--crash-after-submit)`);
+    process.exit(3);
+  }
+  const recorded = await proxyOk(
+    'POST',
+    `/api/batches/${batchId}/record-settlement`,
+    { settlementId: updateId },
+    SERVICE_TOKEN,
+    'record-settlement',
+  );
+  log(`${batchId}: recorded ${recorded.recorded?.length ?? 0} payment(s)`);
+  return 'settled';
+}
+
 function writeHeartbeat(beat) {
   if (!HEARTBEAT_FILE) return;
   const tmp = `${HEARTBEAT_FILE}.tmp`;
@@ -372,7 +522,24 @@ async function tick(only) {
   const all = (await records()).filter((rec) => rec.operator === OPERATOR && (!only || rec.streamId === only));
   const live = all.length ? await allocations() : [];
   const problems = [];
+  const batches = new Map();
   for (const rec of all) {
+    const batchId = batchOf(rec);
+    if (batchId) batches.set(batchId, [...(batches.get(batchId) ?? []), rec]);
+  }
+  for (const [batchId, members] of batches) {
+    try {
+      const reason = await tickBatch(batchId, members, live);
+      if (reason === 'reconcile_blocked' || !QUIET_SETTLE_REASONS.has(reason) && !['idle', 'released', 'awaiting_funding'].includes(reason)) {
+        problems.push({ streamId: batchId, problem: reason === 'reconcile_blocked' ? reason : `settle_${reason}` });
+      }
+    } catch (err) {
+      problems.push({ streamId: batchId, problem: err.message.slice(0, 200) });
+      log(`${batchId}: ${err.message}`);
+    }
+  }
+  for (const rec of all) {
+    if (batchOf(rec)) continue;
     try {
       const state = await reconcile(rec);
       if (state === 'blocked' || state === 'unknown') problems.push({ streamId: rec.streamId, problem: `reconcile_${state}` });
@@ -392,6 +559,11 @@ async function tick(only) {
 }
 
 async function cancel(streamId) {
+  if ((await batchRecords(streamId)).length > 0) {
+    const result = await proxyOk('POST', `/api/batches/${streamId}/cancel`, {}, need('PROXY_SERVICE_TOKEN', SERVICE_TOKEN), 'cancel batch');
+    log(`${streamId}: released ${result.released.length} allocation(s); ${result.cancelled.length} recipient(s) cancelled`);
+    return;
+  }
   const rec = await record(streamId);
   const result = await proxyOk('POST', `/api/distributions/${rec.contractId}/cancel`, {}, need('PROXY_SERVICE_TOKEN', SERVICE_TOKEN), 'cancel');
   log(`${streamId}: released ${result.released.length} allocation(s); batch cancelled (update ${result.updateId})`);
@@ -433,7 +605,11 @@ try {
   else if (command === 'run') await run(flags);
   else if (command === 'status') await status(positional[0]);
   else if (command === 'cancel') await cancel(need('streamId', positional[0]));
-  else fail('usage: distribution-operator.mjs <create|fund|authorize|run|status|cancel> ...');
+  else if (command === 'create-batch') await createBatch(positional[0]);
+  else if (command === 'fund-batch') await fundBatch(need('batchId', positional[0]), flags);
+  else if (['stop', 'pause', 'resume', 'change-amount'].includes(command)) {
+    await memberAction(command, need('streamId', positional[0]), flags);
+  } else fail('usage: distribution-operator.mjs <create|create-batch|fund|fund-batch|authorize|run|status|cancel|stop|pause|resume|change-amount> ...');
 } catch (err) {
   fail(err.message);
 }

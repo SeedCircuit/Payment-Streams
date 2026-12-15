@@ -7,6 +7,7 @@ import {
   buildDistributionAllocationFactoryPlan,
   buildDistributionRecipientAllocationFactoryPlan,
   buildDistributionSettlementFactoryPlan,
+  buildDistributionGroupSettlementPlan,
   buildDistributionCreate,
   calculateDistributionAmounts,
   recordDistributionSettlement,
@@ -510,5 +511,81 @@ describe('recordDistributionSettlement', () => {
       }),
       ['operator'],
     );
+  });
+});
+
+describe('buildDistributionGroupSettlementPlan', () => {
+  const settlement = {
+    executor: 'operator',
+    settlementRefId: 'batch-1:funding:1',
+    requestedAt: new Date('2026-01-08T00:00:00Z'),
+    meta: { 'cantonstreams.dev/batch-id': 'batch-1' },
+  };
+  const member = (legId: string, owner: string, amount: string, allocationCid: string, rolled: boolean, continues: boolean) => ({
+    leg: {
+      legId,
+      receiver: { owner, id: '' },
+      rule: { type: 'fixed' as const, amountPerPeriod: amount },
+      meta: { 'cantonstreams.dev/stream-id': `batch-1.${legId}` },
+    },
+    amount,
+    allocationCid,
+    rolled,
+    continues,
+  });
+
+  it('pays only the members it is given from one shared payer allocation', () => {
+    const result = buildDistributionGroupSettlementPlan({
+      payerAccount: { owner: 'payer', id: '' },
+      instrumentId: { admin: 'cc-admin', id: 'Amulet' },
+      settlement,
+      payerAllocationCid: 'payer-head',
+      payerNextIterationFunding: { Amulet: '19' },
+      members: [member('r1', 'alice', '5', 'alice-alloc', true, true)],
+      meta: { 'cantonstreams.dev/leg-periods': 'r1:2' },
+    });
+    const args = result.choiceArguments as Record<string, any>;
+    expect(args.transferLegs).toHaveLength(1);
+    expect(args.transferLegs[0]).toMatchObject({
+      transferLegId: 'r1',
+      sender: { owner: 'payer' },
+      receiver: { owner: 'alice' },
+      meta: { values: { 'cantonstreams.dev/stream-id': 'batch-1.r1' } },
+    });
+    expect(args.allocations[0].allocationCid).toBe('payer-head');
+    expect(args.allocations[0].extraTransferLegSides.map((s: any) => [s.transferLegId, s.side])).toEqual([['r1', 'SenderSide']]);
+    expect(args.allocations[0].nextIterationFunding).toEqual({ Amulet: '19.0000000000' });
+    expect(args.allocations[1].allocationCid).toBe('alice-alloc');
+    expect(args.allocations[1].extraTransferLegSides.map((s: any) => [s.transferLegId, s.side])).toEqual([['r1', 'ReceiverSide']]);
+    expect(args.allocations[1].nextIterationFunding).toEqual({});
+    expect(args.extraArgs.meta.values['cantonstreams.dev/leg-periods']).toBe('r1:2');
+    expect(result.settlementLegs.map((leg) => [leg.legId, leg.amount.toFixed(1)])).toEqual([['r1', '5.0']]);
+  });
+
+  it('leaves a first-period recipient allocation as authorized and ends finished members', () => {
+    const result = buildDistributionGroupSettlementPlan({
+      payerAccount: { owner: 'payer', id: '' },
+      instrumentId: { admin: 'cc-admin', id: 'Amulet' },
+      settlement,
+      payerAllocationCid: 'payer-head',
+      members: [member('r1', 'alice', '5', 'alice-alloc', false, false), member('r2', 'bob', '7', 'bob-alloc', true, false)],
+    });
+    const args = result.choiceArguments as Record<string, any>;
+    expect(args.allocations[0].nextIterationFunding).toBeNull();
+    expect(args.allocations[1].extraTransferLegSides ?? []).toEqual([]);
+    expect(args.allocations[1].nextIterationFunding).toBeNull();
+    expect(args.allocations[2].nextIterationFunding).toBeNull();
+  });
+
+  it('rejects an empty or duplicated member list', () => {
+    const base = {
+      payerAccount: { owner: 'payer', id: '' },
+      instrumentId: { admin: 'cc-admin', id: 'Amulet' },
+      settlement,
+      payerAllocationCid: 'payer-head',
+    };
+    expect(() => buildDistributionGroupSettlementPlan({ ...base, members: [] })).toThrow(/at least one member/);
+    const dup = member('r1', 'alice', '5', 'a', false, true);
+    expect(() => buildDistributionGroupSettlementPlan({ ...base, members: [dup, dup] })).toThrow(/unique/);
   });
 });

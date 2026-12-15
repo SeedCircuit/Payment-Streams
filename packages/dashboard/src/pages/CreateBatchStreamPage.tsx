@@ -13,6 +13,7 @@ import {
   type BatchRecipientDraft,
   type PeriodUnit,
 } from '../lib/schemas/createBatchStream.js';
+import { formatSpan } from '../lib/distributionSchedule.js';
 
 const inputStyle: CSSProperties = {
   width: '100%',
@@ -124,7 +125,7 @@ export function CreateBatchStreamPage() {
     if (!validation.ok) return;
     try {
       const result = await create.mutateAsync({ ...validation.request, idempotencyKey });
-      navigate(`/distributions?stream=${encodeURIComponent(result.streamId)}&fund=1`);
+      navigate(`/distributions?stream=${encodeURIComponent(result.batchId ?? result.streamId)}&fund=1`);
     } catch {
       return;
     }
@@ -340,8 +341,14 @@ export function CreateBatchStreamPage() {
           )}
           <ul style={{ margin: 0, paddingLeft: 16, fontSize: 11.5, lineHeight: 1.6, color: 'var(--fg-3)' }}>
             <li>Payments are released in steps at the end of each period, not continuously.</li>
-            <li>Each recipient authorizes receipt once after you fund. You get an invite link for each.</li>
-            <li>You can cancel at any time; whatever has not been paid returns to your wallet.</li>
+            <li>
+              Each recipient authorizes receipt once with their own invite link and is paid as soon as
+              they authorize. Nobody waits for the others.
+            </li>
+            <li>
+              You can pause, stop or change any recipient later, or cancel the whole batch; whatever
+              has not been paid returns to your wallet.
+            </li>
           </ul>
           {create.isError && <FieldError text={(create.error as Error).message} />}
           <button className="btn btn-primary" type="submit" disabled={create.isPending || !party}>
@@ -356,13 +363,7 @@ export function CreateBatchStreamPage() {
   );
 }
 
-export function formatSpan(seconds: number): string {
-  const days = seconds / 86_400;
-  if (days >= 1) return `${Number.isInteger(days) ? days : days.toFixed(1)} days`;
-  const hours = seconds / 3_600;
-  if (hours >= 1) return `${Number.isInteger(hours) ? hours : hours.toFixed(1)} hours`;
-  return `${Math.round(seconds / 60)} minutes`;
-}
+export { formatSpan };
 
 function SummaryRow({ label, value }: { readonly label: string; readonly value: string }) {
   return (

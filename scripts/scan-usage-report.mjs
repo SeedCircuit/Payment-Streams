@@ -84,6 +84,8 @@ const EXCLUSION_REASONS = ['affiliate_payer', 'affiliate_receiver', 'self_paymen
 const STREAM_ID_KEY = 'cantonstreams.dev/stream-id';
 const SEQUENCE_KEY = 'cantonstreams.dev/settlement-sequence';
 const PERIOD_KEY = 'cantonstreams.dev/period';
+const BATCH_ID_KEY = 'cantonstreams.dev/batch-id';
+const LEG_PERIODS_KEY = 'cantonstreams.dev/leg-periods';
 const RECIPIENT_AUTHORIZATION_KEY = 'cantonstreams.dev/recipient-authorization-id';
 
 export const EVENT_KINDS = Object.freeze({
@@ -132,6 +134,14 @@ const cycleOf = (ref) => {
 };
 const legIdOf = (v) => (v && typeof v === 'object' ? v.text ?? v.id : v);
 const sequenceOf = (e) => intOf(e.sequence) ?? intOf(e.period) ?? cycleOf(e.ref);
+const legPeriodsOf = (v) => new Map(String(v ?? '').split(',').map((p) => p.trim().split(':')).filter((p) => p.length === 2).map(([l, n]) => [l, intOf(n)]));
+const paymentClaimsOf = (e) => {
+  const perLeg = (e.legs ?? []).filter((l) => l.streamId && l.sequence !== undefined);
+  if (perLeg.length) return perLeg.map((l) => [l.streamId, l.sequence]);
+  const streamId = paymentStreamOf(e);
+  const sequence = sequenceOf(e);
+  return streamId && sequence !== undefined ? [[streamId, sequence]] : [];
+};
 const paymentStreamOf = (e) => e.streamId ?? (e.ref ? streamOf(e.ref) : undefined);
 
 export function registryFrom(integrators) {
@@ -193,14 +203,21 @@ export function attributionOf(ev, known = new Map()) {
   if (ev.choice === 'SettlementFactory_SettleBatch') {
     const values = arg.extraArgs?.meta?.values ?? {};
     const legs = arg.transferLegs ?? [];
-    const streamId = values[STREAM_ID_KEY];
+    const batchId = values[STREAM_ID_KEY] ? undefined : values[BATCH_ID_KEY];
+    const streamId = values[STREAM_ID_KEY] ?? batchId;
     if ((!values[META_KEY] && !streamId) || !legs.length) return undefined;
     const receivers = [...new Set(legs.map((l) => partyOf(l.receiver)).filter(Boolean))];
     const metaLegIds = String(values['cantonstreams.dev/legs'] ?? '').split(',').map((s) => s.trim()).filter(Boolean);
-    const legDetails = legs.map((l, i) => ({
-      legId: legIdOf(l.transferLegId) ?? metaLegIds[i] ?? String(i + 1),
-      sender: partyOf(l.sender), receiver: partyOf(l.receiver), amount: Number(l.amount ?? 0),
-    }));
+    const legPeriods = legPeriodsOf(values[LEG_PERIODS_KEY]);
+    const legDetails = legs.map((l, i) => {
+      const legId = legIdOf(l.transferLegId) ?? metaLegIds[i] ?? String(i + 1);
+      const memberStreamId = batchId ? l.meta?.values?.[STREAM_ID_KEY] ?? `${batchId}.${legId}` : undefined;
+      return {
+        legId,
+        sender: partyOf(l.sender), receiver: partyOf(l.receiver), amount: Number(l.amount ?? 0),
+        ...(memberStreamId ? { streamId: memberStreamId, sequence: legPeriods.get(legId) } : {}),
+      };
+    });
     return classified('settle_batch', {
       ref: values[META_KEY], ...tagMeta(values),
       sender: partyOf(legs[0].sender), receiver: receivers[0], receivers,
@@ -208,8 +225,9 @@ export function attributionOf(ev, known = new Map()) {
       ...(streamId
         ? {
             streamId,
+            ...(batchId ? { batchId } : {}),
             legs: legDetails,
-            relationships: legDetails.map((l) => `${streamId}/${l.legId}`),
+            relationships: legDetails.map((l) => `${l.streamId ?? streamId}/${l.legId}`),
             sequence: intOf(values[SEQUENCE_KEY]) ?? intOf(values[PERIOD_KEY]),
             activatedAt: values['cantonstreams.dev/activated-at'],
             settledAt: values['cantonstreams.dev/settled-at'],
@@ -296,7 +314,8 @@ export function legsOf(e) {
     if (Array.isArray(e.legs) && e.legs.length) {
       return e.legs.map((l) => ({
         legId: l.legId, sender: l.sender ?? e.sender, receiver: l.receiver, amount: Number(l.amount ?? 0),
-        relationship: `${e.streamId}/${l.legId}`, kind: 'distribution',
+        relationship: `${l.streamId ?? e.streamId}/${l.legId}`, kind: 'distribution',
+        ...(l.streamId ? { streamId: l.streamId, sequence: l.sequence } : {}),
       }));
     }
     const rels = e.relationships ?? [];
@@ -376,23 +395,20 @@ export function normalizeEvidence(evidence, { fromMs, toMs: toBound } = {}) {
     }
     seen.add(key);
     if (e.countsAsPayment) {
-      const streamId = paymentStreamOf(e);
-      const sequence = sequenceOf(e);
-      if (streamId && sequence !== undefined) {
-        const claimKey = `${streamId}#${sequence}`;
-        const first = claims.get(claimKey);
-        if (first) {
-          stats.conflicting += 1;
-          const c = conflicts.get(claimKey) ?? {
-            source: 'scan', streamId, sequence,
-            counted: { updateId: first.updateId, recordTime: first.recordTime }, ignored: [],
-          };
-          c.ignored.push({ updateId: e.updateId, recordTime: e.recordTime });
-          conflicts.set(claimKey, c);
-          continue;
-        }
-        claims.set(claimKey, e);
+      const keys = paymentClaimsOf(e).map(([streamId, sequence]) => ({ streamId, sequence, claimKey: `${streamId}#${sequence}` }));
+      const clash = keys.find((k) => claims.has(k.claimKey));
+      if (clash) {
+        const first = claims.get(clash.claimKey);
+        stats.conflicting += 1;
+        const c = conflicts.get(clash.claimKey) ?? {
+          source: 'scan', streamId: clash.streamId, sequence: clash.sequence,
+          counted: { updateId: first.updateId, recordTime: first.recordTime }, ignored: [],
+        };
+        c.ignored.push({ updateId: e.updateId, recordTime: e.recordTime });
+        conflicts.set(clash.claimKey, c);
+        continue;
       }
+      for (const k of keys) claims.set(k.claimKey, e);
     }
     kept.push(e);
   }
@@ -508,9 +524,9 @@ export function evaluateScheduledSettlements(stream, legId, window, { graceMs = 
     (toMs(settled.at) <= dueMs + graceMs ? seq.onTime : seq.late).push(k);
     const row = settled.settlementId ? scanByUpdateId.get(settled.settlementId) : undefined;
     const corroborated = row?.kind === 'settle_batch'
-      && row.streamId === stream.streamId
-      && sequenceOf(row) === k
-      && (row.legs ?? []).some((l) => l.legId === legId);
+      && (row.legs ?? []).some((l) => l.legId === legId
+        && (l.streamId ?? row.streamId) === stream.streamId
+        && (l.sequence ?? sequenceOf(row)) === k);
     if (!corroborated) seq.uncorroborated.push(k);
   }
   const reasons = [
@@ -636,7 +652,7 @@ export function buildRelationships(evaluated, opts = {}) {
       let g = groups.get(leg.relationship);
       if (!g) {
         g = {
-          relationship: leg.relationship, kind: leg.kind, streamId: e.streamId ?? streamOf(e.ref), legId: leg.legId,
+          relationship: leg.relationship, kind: leg.kind, streamId: leg.streamId ?? e.streamId ?? streamOf(e.ref), legId: leg.legId,
           payer: leg.sender, receiver: leg.receiver, rows: [], exclusion: new Set(),
         };
         groups.set(leg.relationship, g);
@@ -645,7 +661,7 @@ export function buildRelationships(evaluated, opts = {}) {
       g.rows.push({
         t: toMs(e.recordTime) ?? toMs(e.settledAt),
         updateId: e.updateId,
-        period: Number(sequenceOf(e)),
+        period: Number(leg.sequence ?? sequenceOf(e)),
         activatedMs: toMs(e.activatedAt),
         appMeta: e.appMeta, integratorMeta: e.integratorMeta,
       });

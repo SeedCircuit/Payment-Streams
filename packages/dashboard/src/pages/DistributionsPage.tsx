@@ -1,8 +1,8 @@
-import { useEffect, useState, type CSSProperties, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 import Decimal from 'decimal.js';
 import { Check, Copy, Layers, Plus, RotateCcw, WalletCards, XCircle } from 'lucide-react';
-import type { DistributionAccount, DistributionRecord, SupportedAsset } from '../api/client.js';
+import type { DistributionAccount, DistributionRecord } from '../api/client.js';
 import {
   useAuthorizeDistributionReceipt,
   useCancelDistribution,
@@ -10,56 +10,47 @@ import {
   useFundDistribution,
 } from '../hooks/useDistributions.js';
 import { useAssets } from '../hooks/useAssets.js';
-import { useCantonCoinBalance } from '../hooks/useCantonCoinBalance.js';
-import { useAssetBalance } from '../hooks/useAssetBalance.js';
 import { useAuth } from '../store/auth.js';
 import { displayName, fmtAmount, instrumentLabel } from '../lib/format.js';
 import { ErrorState, Modal, PageHeader, Skeleton } from '../components/common/index.js';
 import { StatusBadge } from '../components/primitives/StatusBadge.js';
 import type { PeriodUnit } from '../lib/schemas/createBatchStream.js';
+import {
+  cadence,
+  defaultPeriodsToFund,
+  effectiveStatus,
+  elapsedPeriods,
+  isAuthorized,
+  legAmount,
+  nextPayment,
+  scheduledPeriods,
+  statusLabel,
+  suggestedFundingDeadline,
+} from '../lib/distributionSchedule.js';
+import { groupDistributions } from '../lib/batchGroups.js';
+import {
+  FundingBalance,
+  Metric,
+  eyebrowStyle,
+  formatWhen,
+  inputStyle,
+  inviteUrl,
+  labelStyle,
+  toLocalDateTimeInput,
+  trim,
+} from '../components/distributions/shared.js';
+import { MemberBatchCard } from '../components/distributions/MemberBatchCard.js';
+import { MemberRecipientCard } from '../components/distributions/MemberRecipientCard.js';
 
-const inputStyle: CSSProperties = {
-  width: '100%',
-  background: 'var(--bg-elev)',
-  border: '1px solid var(--line-2)',
-  borderRadius: 'var(--r-sm)',
-  padding: '9px 11px',
-  fontSize: 13,
-  color: 'var(--fg)',
-  outline: 'none',
+export {
+  cadence,
+  effectiveStatus,
+  elapsedPeriods,
+  nextPayment,
+  scheduledPeriods,
+  statusLabel,
+  suggestedFundingDeadline,
 };
-
-const eyebrowStyle: CSSProperties = {
-  fontSize: 10.5,
-  textTransform: 'uppercase',
-  letterSpacing: '0.08em',
-  color: 'var(--fg-4)',
-};
-
-export function statusLabel(status: DistributionRecord['status']): string {
-  if (status === 'DistributionActive') return 'Active';
-  if (status === 'DistributionPaused') return 'Paused';
-  if (status === 'DistributionCompleted') return 'Completed';
-  if (status === 'DistributionCancelled') return 'Cancelled';
-  if (status === 'AwaitingRecipients') return 'Awaiting recipients';
-  return 'Awaiting funding';
-}
-
-export function cadence(seconds: number): string {
-  const units: Array<[number, string]> = [
-    [604_800, 'week'],
-    [86_400, 'day'],
-    [3_600, 'hour'],
-    [60, 'minute'],
-  ];
-  for (const [size, name] of units) {
-    if (seconds % size === 0) {
-      const count = seconds / size;
-      return count === 1 ? `Every ${name}` : `Every ${count} ${name}s`;
-    }
-  }
-  return `Every ${seconds.toLocaleString()} seconds`;
-}
 
 function periodToDraft(seconds: number): { every: string; unit: PeriodUnit } {
   if (seconds % 604_800 === 0) return { every: String(seconds / 604_800), unit: 'weeks' };
@@ -68,152 +59,8 @@ function periodToDraft(seconds: number): { every: string; unit: PeriodUnit } {
   return { every: String(Math.max(1, Math.round(seconds / 60))), unit: 'minutes' };
 }
 
-function legAmount(record: DistributionRecord, index: number): Decimal {
-  const rule = record.legs[index]!.rule;
-  return rule.type === 'fixed'
-    ? new Decimal(rule.amountPerPeriod)
-    : new Decimal(record.grossAmountPerPeriod ?? 0).times(rule.basisPoints).div(10_000);
-}
-
-function sameAccount(left: DistributionAccount, right: DistributionAccount): boolean {
-  return (
-    left.owner === right.owner &&
-    (left.provider ?? undefined) === (right.provider ?? undefined) &&
-    left.id === right.id
-  );
-}
-
 function accountKey(account: DistributionAccount): string {
   return `${account.owner}|${account.provider ?? ''}|${account.id}`;
-}
-
-function isAuthorized(record: DistributionRecord, account: DistributionAccount): boolean {
-  return record.recipientAuthorizations.some((authorization) =>
-    sameAccount(authorization.receiver, account),
-  );
-}
-
-export function scheduledPeriods(record: DistributionRecord): number | undefined {
-  if (!record.endTime) return undefined;
-  return Math.floor(
-    (new Date(record.endTime).getTime() - new Date(record.startTime).getTime()) /
-      (record.periodSeconds * 1000),
-  );
-}
-
-export function effectiveStatus(record: DistributionRecord): DistributionRecord['status'] {
-  const scheduled = scheduledPeriods(record);
-  if (record.status === 'AwaitingFunding' && scheduled !== undefined && record.settlementCount >= scheduled) {
-    return 'DistributionCompleted';
-  }
-  return record.status;
-}
-
-export function nextPayment(record: DistributionRecord): { at: Date; sequence: number } | undefined {
-  const scheduled = scheduledPeriods(record);
-  const sequence = record.settlementCount + 1;
-  if (scheduled !== undefined && sequence > scheduled) return undefined;
-  if (new Decimal(record.totalFunded ?? 0).lte(record.totalGrossSettled ?? 0)) return undefined;
-  return { at: new Date(Date.parse(record.startTime) + sequence * record.periodSeconds * 1000), sequence };
-}
-
-function FundingBalance({
-  party,
-  record,
-  asset,
-  reserving,
-}: {
-  readonly party: string | undefined;
-  readonly record: DistributionRecord;
-  readonly asset: SupportedAsset | undefined;
-  readonly reserving: Decimal;
-}) {
-  const isCc = record.instrumentId.id === 'Amulet';
-  const cc = useCantonCoinBalance();
-  const other = useAssetBalance(
-    party,
-    isCc
-      ? undefined
-      : {
-          id: record.instrumentId.id,
-          admin: record.instrumentId.admin,
-          ...(asset?.holdingTemplateId ? { holdingTemplateId: asset.holdingTemplateId } : {}),
-        },
-  );
-  const balance = isCc ? cc : other;
-  const unit = instrumentLabel(record.instrumentId.id);
-  const available = balance.display === null ? null : new Decimal(balance.display);
-  const remaining = available?.minus(reserving);
-  const row = (label: string, value: string, color = 'var(--fg-2)') => (
-    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 16, marginBottom: 7, color }}>
-      <span>{label}</span>
-      <span className="mono">{value}</span>
-    </div>
-  );
-  return (
-    <div style={{ marginBottom: 12, paddingBottom: 10, borderBottom: '1px solid var(--line)' }}>
-      {row(
-        'Available in your wallet',
-        available ? `${trim(available)} ${unit}` : balance.isLoading ? 'Checking…' : 'Not available',
-      )}
-      {row('Reserved for these payments', `${trim(reserving)} ${unit}`, 'var(--fg)')}
-      {row('Transaction fees', 'Shown by your wallet')}
-      {remaining &&
-        row(
-          'Left after reserving',
-          `${trim(remaining)} ${unit}`,
-          remaining.isNegative() ? 'var(--danger)' : 'var(--fg-2)',
-        )}
-      {remaining?.isNegative() && (
-        <p style={{ margin: '4px 0 0', color: 'var(--danger)', fontSize: 11.5 }}>
-          Your wallet does not hold enough {unit} for this many payments. Fund fewer payments now and
-          the rest later.
-        </p>
-      )}
-    </div>
-  );
-}
-
-function fundedPeriods(record: DistributionRecord): number {
-  if (!record.grossAmountPerPeriod || !record.totalFunded) return 0;
-  return new Decimal(record.totalFunded).div(record.grossAmountPerPeriod).ceil().toNumber();
-}
-
-export function elapsedPeriods(record: DistributionRecord, now: number): number {
-  const elapsed = Math.floor(
-    (now - new Date(record.startTime).getTime()) / (record.periodSeconds * 1000),
-  );
-  const cap = scheduledPeriods(record);
-  return Math.max(0, cap === undefined ? elapsed : Math.min(elapsed, cap));
-}
-
-function toLocalDateTimeInput(value: Date): string {
-  return new Date(value.getTime() - value.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
-}
-
-export function suggestedFundingDeadline(record: DistributionRecord, periods: number): Date {
-  const periodMs = record.periodSeconds * 1000;
-  const lastDueAt =
-    new Date(record.startTime).getTime() + (fundedPeriods(record) + periods) * periodMs;
-  const grace = Math.min(Math.max(periodMs, 15 * 60_000), 86_400_000);
-  return new Date(Math.max(Date.now() + 15 * 60_000, lastDueAt + grace));
-}
-
-function defaultPeriodsToFund(record: DistributionRecord): number {
-  const scheduled = scheduledPeriods(record);
-  return scheduled === undefined ? 1 : Math.max(1, scheduled - fundedPeriods(record));
-}
-
-function inviteUrl(streamId: string): string {
-  return `${window.location.origin}/distributions/invite/${encodeURIComponent(streamId)}`;
-}
-
-function formatWhen(value: string | Date): string {
-  return new Date(value).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
-}
-
-function trim(value: Decimal): string {
-  return fmtAmount(value.toFixed());
 }
 
 export function DistributionsPage() {
@@ -236,8 +83,12 @@ export function DistributionsPage() {
     recordId: string;
     message: string;
   } | null>(null);
+  const [autoFundBatch, setAutoFundBatch] = useState<string | null>(null);
 
   const records = distributions.data ?? [];
+  const isPayerRecord = (record: DistributionRecord) =>
+    record.payerAccount.owner === party && record.viewerRole !== 'recipient';
+  const items = useMemo(() => groupDistributions(records, isPayerRecord), [records, party]);
 
   const openFunding = (record: DistributionRecord) => {
     const count = defaultPeriodsToFund(record);
@@ -250,9 +101,12 @@ export function DistributionsPage() {
 
   useEffect(() => {
     if (!focusStream || params.get('fund') !== '1' || !party) return;
+    const member = records.find((candidate) => candidate.batchId === focusStream);
     const record = records.find((candidate) => candidate.streamId === focusStream);
-    if (!record) return;
-    if (record.payerAccount.owner === party && effectiveStatus(record) === 'AwaitingFunding') {
+    if (!member && !record) return;
+    if (member) {
+      if (isPayerRecord(member)) setAutoFundBatch(focusStream);
+    } else if (record && record.payerAccount.owner === party && effectiveStatus(record) === 'AwaitingFunding') {
       openFunding(record);
     }
     const next = new URLSearchParams(params);
@@ -304,7 +158,9 @@ export function DistributionsPage() {
         recordId: record.contractId,
         message:
           result.confirmation === 'confirmed'
-            ? 'Receipt authorized. Payments start once every recipient has authorized.'
+            ? record.batchId
+              ? 'Receipt authorized. Your payments start now; periods already due are paid in catch-up while the funding lasts.'
+              : 'Receipt authorized. Payments start once every recipient has authorized.'
             : 'Your wallet accepted the authorization but did not confirm it yet. Do not authorize again; this page updates shortly.',
       });
     } catch {
@@ -375,7 +231,8 @@ export function DistributionsPage() {
           <div style={{ fontSize: 13.5, color: 'var(--fg)' }}>No batch streams yet</div>
           <p style={{ margin: '6px auto 16px', maxWidth: 520, fontSize: 12.5, lineHeight: 1.55, color: 'var(--fg-3)' }}>
             Add the parties you pay and an amount for each. You reserve the total once from your wallet,
-            each recipient authorizes receipt once, and payments go out automatically every period.
+            each recipient authorizes receipt once, and from then on they are paid automatically every
+            period.
           </p>
           <button className="btn btn-primary" onClick={() => navigate('/distributions/new')}>
             <Plus size={14} /> New batch stream
@@ -384,7 +241,38 @@ export function DistributionsPage() {
       )}
 
       <div style={{ display: 'grid', gap: 14 }}>
-        {records.map((record) => {
+        {items.map((item) => {
+          if (item.kind === 'batch') {
+            return (
+              <MemberBatchCard
+                key={`batch-${item.batch.batchId}`}
+                batch={item.batch}
+                party={party}
+                focused={item.batch.batchId === focusStream}
+                autoFund={autoFundBatch === item.batch.batchId}
+                onAutoFundConsumed={() => setAutoFundBatch(null)}
+              />
+            );
+          }
+          const record = item.record;
+          if (item.kind === 'member') {
+            return (
+              <MemberRecipientCard
+                key={record.contractId}
+                record={record}
+                party={party}
+                focused={record.streamId === focusStream || record.batchId === focusStream}
+                authorizing={authorizeReceipt.isPending}
+                onAuthorize={(target, account) => void authorizeReceiver(target, account)}
+                {...(authorizationResult?.recordId === record.contractId
+                  ? { message: authorizationResult.message }
+                  : {})}
+                {...(authorizeReceipt.isError && authorizeReceipt.variables?.record.contractId === record.contractId
+                  ? { error: (authorizeReceipt.error as Error).message }
+                  : {})}
+              />
+            );
+          }
           const isPayer = record.payerAccount.owner === party && record.viewerRole !== 'recipient';
           const status = effectiveStatus(record);
           const closed = status === 'DistributionCompleted' || status === 'DistributionCancelled';
@@ -571,7 +459,7 @@ export function DistributionsPage() {
             <div style={{ marginTop: 14, padding: 12, borderRadius: 10, background: 'var(--card-2)', fontSize: 12, color: 'var(--fg-3)' }}>
               <FundingBalance
                 party={party ?? undefined}
-                record={selected}
+                instrumentId={selected.instrumentId}
                 asset={assets.data?.find(
                   (a) => a.instrumentAdmin === selected.instrumentId.admin && a.instrumentId === selected.instrumentId.id,
                 )}
@@ -773,49 +661,3 @@ function RecipientBody({ record, unit }: { readonly record: DistributionRecord; 
     </>
   );
 }
-
-function Metric({
-  label,
-  value,
-  emphasis = false,
-  mono = true,
-}: {
-  readonly label: string;
-  readonly value: string;
-  readonly emphasis?: boolean;
-  readonly mono?: boolean;
-}) {
-  return (
-    <div
-      style={{
-        padding: 11,
-        borderRadius: 10,
-        background: emphasis ? 'var(--accent-soft)' : 'var(--card-2)',
-      }}
-    >
-      <div style={{ fontSize: 10.5, color: emphasis ? 'var(--fg-2)' : 'var(--fg-3)', marginBottom: 4 }}>{label}</div>
-      <div
-        className={mono ? 'mono' : undefined}
-        style={{
-          fontSize: emphasis ? 14.5 : 13,
-          fontWeight: emphasis ? 600 : undefined,
-          color: 'var(--fg)',
-          fontVariantNumeric: 'tabular-nums',
-          whiteSpace: 'nowrap',
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-        }}
-      >
-        {value}
-      </div>
-    </div>
-  );
-}
-
-const labelStyle: CSSProperties = {
-  display: 'grid',
-  gap: 6,
-  marginBottom: 13,
-  fontSize: 12,
-  color: 'var(--fg-2)',
-};

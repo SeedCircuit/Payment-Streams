@@ -13,6 +13,7 @@ export const ALLOCATION_V2_INTERFACE_ID =
   '#splice-api-token-allocation-v2:Splice.Api.Token.AllocationV2:Allocation';
 
 const STREAM_ID_META = 'cantonstreams.dev/stream-id';
+const BATCH_ID_META = 'cantonstreams.dev/batch-id';
 const AUTHORIZATION_ID_META = 'cantonstreams.dev/recipient-authorization-id';
 
 export interface StreamAllocation {
@@ -23,6 +24,10 @@ export interface StreamAllocation {
   readonly hasRunway: boolean;
   readonly settlementDeadline: string | undefined;
   readonly authorizationId: string | undefined;
+  readonly batchId?: string | undefined;
+  readonly memberStreamId?: string | undefined;
+  readonly reserved?: Decimal | undefined;
+  readonly fundedPeriods?: number | undefined;
 }
 
 export type ContractFate =
@@ -69,6 +74,14 @@ export function decodeStreamAllocation(event: any): StreamAllocation {
     hasRunway: hasEntries(view.allocation?.nextIterationFunding),
     settlementDeadline: view.allocation?.settlementDeadline ?? undefined,
     authorizationId: allocationMeta[AUTHORIZATION_ID_META],
+    batchId: settlementMeta[BATCH_ID_META],
+    memberStreamId: allocationMeta[STREAM_ID_META],
+    fundedPeriods: allocationMeta['cantonstreams.dev/funded-periods']
+      ? Number(allocationMeta['cantonstreams.dev/funded-periods'])
+      : undefined,
+    reserved: Object.values(
+      (view.allocation?.nextIterationFunding ?? {}) as Record<string, unknown>,
+    ).reduce<Decimal>((sum, amount) => sum.plus(String(amount ?? 0)), new Decimal(0)),
   };
 }
 
@@ -76,6 +89,14 @@ export async function listStreamAllocations(
   operator: string,
   streamId: string,
 ): Promise<StreamAllocation[]> {
+  return (await listOperatorAllocations(operator)).filter((allocation) => allocation.streamId === streamId);
+}
+
+export async function listBatchAllocations(operator: string, batchId: string): Promise<StreamAllocation[]> {
+  return (await listOperatorAllocations(operator)).filter((allocation) => allocation.batchId === batchId);
+}
+
+export async function listOperatorAllocations(operator: string): Promise<StreamAllocation[]> {
   const { offset } = await jsonLedger('GET', '/v2/state/ledger-end');
   const rows: any[] = await jsonLedger('POST', '/v2/state/active-contracts', {
     eventFormat: {
@@ -103,8 +124,7 @@ export async function listStreamAllocations(
   return (Array.isArray(rows) ? rows : [])
     .map((row) => row?.contractEntry?.JsActiveContract?.createdEvent)
     .filter(Boolean)
-    .map(decodeStreamAllocation)
-    .filter((allocation) => allocation.streamId === streamId);
+    .map(decodeStreamAllocation);
 }
 
 export async function contractFate(operator: string, contractId: string): Promise<ContractFate> {
@@ -138,6 +158,7 @@ export function classifyAllocationConsumption(
   update: unknown,
   allocationCid: string,
   streamId: string,
+  batchId?: string,
 ): AllocationConsumption {
   const transaction = (update as any)?.update?.Transaction?.value ?? {};
   const updateId = String(transaction.updateId ?? '');
@@ -146,7 +167,9 @@ export function classifyAllocationConsumption(
   const settle = exercised.find(
     (event) =>
       event.choice === 'SettlementFactory_SettleBatch' &&
-      event.choiceArgument?.extraArgs?.meta?.values?.[STREAM_ID_META] === streamId,
+      (batchId
+        ? event.choiceArgument?.extraArgs?.meta?.values?.[BATCH_ID_META] === batchId
+        : event.choiceArgument?.extraArgs?.meta?.values?.[STREAM_ID_META] === streamId),
   );
   if (settle) {
     return {

@@ -539,6 +539,81 @@ export function buildDistributionSettlementFactoryPlan(
   };
 }
 
+export interface DistributionGroupSettlementMember {
+  readonly leg: DistributionLeg;
+  readonly amount: Decimal.Value;
+  readonly allocationCid: string;
+  readonly rolled: boolean;
+  readonly continues: boolean;
+}
+
+export interface BuildDistributionGroupSettlementParams {
+  readonly payerAccount: AccountV2 & { readonly owner: string };
+  readonly instrumentId: InstrumentIdV2;
+  readonly settlement: AllocationSettlementInfo;
+  readonly payerAllocationCid: string;
+  readonly payerNextIterationFunding?: NextIterationFundingAmounts | undefined;
+  readonly members: ReadonlyArray<DistributionGroupSettlementMember>;
+  readonly actors?: ReadonlyArray<string> | undefined;
+  readonly choiceContextValues?: Readonly<Record<string, unknown>> | undefined;
+  readonly meta?: Readonly<Record<string, string>> | undefined;
+}
+
+export function buildDistributionGroupSettlementPlan(
+  params: BuildDistributionGroupSettlementParams,
+): DistributionSettlementFactoryPlan {
+  if (params.members.length === 0) {
+    throw new Error('A group settlement needs at least one member');
+  }
+  const legIds = params.members.map((member) => member.leg.legId);
+  if (new Set(legIds).size !== legIds.length) {
+    throw new Error('Group settlement leg ids must be unique');
+  }
+  const side = (member: DistributionGroupSettlementMember, which: 'SenderSide' | 'ReceiverSide'): TransferLegSideV2 => ({
+    transferLegId: member.leg.legId,
+    side: which,
+    otherside: which === 'SenderSide' ? member.leg.receiver : params.payerAccount,
+    amount: new Decimal(member.amount),
+    instrumentId: params.instrumentId.id,
+    meta: member.leg.meta,
+  });
+  return {
+    choiceArguments: buildSettlementFactorySettleBatchJson({
+      settlement: params.settlement,
+      transferLegs: params.members.map((member) => ({
+        transferLegId: member.leg.legId,
+        sender: params.payerAccount,
+        receiver: member.leg.receiver,
+        amount: new Decimal(member.amount),
+        instrumentId: params.instrumentId.id,
+        meta: member.leg.meta,
+      })),
+      allocations: [
+        {
+          allocationCid: params.payerAllocationCid,
+          extraTransferLegSides: params.members.map((member) => side(member, 'SenderSide')),
+          nextIterationFunding:
+            params.payerNextIterationFunding === undefined
+              ? undefined
+              : { amounts: params.payerNextIterationFunding },
+        },
+        ...params.members.map((member) => ({
+          allocationCid: member.allocationCid,
+          ...(member.rolled ? { extraTransferLegSides: [side(member, 'ReceiverSide')] } : {}),
+          nextIterationFunding: member.continues ? { amounts: {} } : undefined,
+        })),
+      ],
+      actors: params.actors ?? params.settlement.executors ?? [params.settlement.executor],
+      choiceContextValues: params.choiceContextValues,
+      extraArgsMeta: params.meta,
+    }),
+    settlementLegs: params.members.map((member) => ({
+      legId: member.leg.legId,
+      amount: new Decimal(member.amount),
+    })),
+  };
+}
+
 async function exerciseRecord(
   transport: Transport,
   contractId: string,

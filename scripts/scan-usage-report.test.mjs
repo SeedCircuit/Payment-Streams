@@ -603,3 +603,58 @@ test('persisted evidence outside SINCE/UNTIL and the window is filtered before r
   assert.equal(lc3.evidenceFilter.to, at(50));
   assert.deepEqual(lc3.payments.map((p) => p.sequence), [5, 6, 7]);
 });
+
+function memberSettle(batchId, payer, legs, periods, d) {
+  return {
+    choice: 'SettlementFactory_SettleBatch',
+    choice_argument: {
+      transferLegs: legs.map(([legId, receiver]) => ({
+        transferLegId: legId,
+        sender: { owner: payer },
+        receiver: { owner: receiver },
+        amount: '1',
+        meta: { values: { 'cantonstreams.dev/stream-id': `${batchId}.${legId}` } },
+      })),
+      extraArgs: {
+        meta: {
+          values: {
+            'cantonstreams.dev/batch-id': batchId,
+            'cantonstreams.dev/leg-periods': periods,
+            'cantonstreams.dev/settled-at': at(d),
+            'cantonstreams.dev/app': 'streams-operator',
+          },
+        },
+      },
+    },
+    _d: d,
+  };
+}
+
+test('per-recipient batches: each recipient is its own relationship with its own period count', () => {
+  const settles = [
+    memberSettle('mb', PAYER_A, [['r1', R1]], 'r1:1', 7),
+    memberSettle('mb', PAYER_A, [['r1', R1], ['r2', R2]], 'r1:2,r2:1', 14),
+    ...[3, 4, 5].map((n) => memberSettle('mb', PAYER_A, [['r1', R1], ['r2', R2]], `r1:${n},r2:${n - 1}`, 7 * n)),
+  ];
+  const evidence = settles.map((ev, i) => ({
+    ...attributionOf(ev),
+    recordTime: at(ev._d),
+    updateId: `upd-mb-${i + 1}`,
+  }));
+  assert.equal(evidence[1].kind, 'settle_batch');
+  assert.equal(evidence[1].batchId, 'mb');
+  assert.deepEqual(evidence[1].relationships, ['mb.r1/r1', 'mb.r2/r2']);
+  assert.deepEqual(evidence[1].legs.map((l) => [l.streamId, l.sequence]), [['mb.r1', 2], ['mb.r2', 1]]);
+  const lc = scanOnly(evidence);
+  assert.equal(srel(lc, 'mb.r1/r1').settlements, 5);
+  assert.equal(srel(lc, 'mb.r2/r2').settlements, 4);
+  assert.equal(srel(lc, 'mb.r1/r1').receiver, R1);
+});
+
+test('per-recipient batches: a replayed period for one recipient is flagged, not counted twice', () => {
+  const ev = memberSettle('mc', PAYER_A, [['r1', R1]], 'r1:1', 7);
+  const first = { ...attributionOf(ev), recordTime: at(7), updateId: 'upd-mc-1' };
+  const replay = { ...attributionOf(ev), recordTime: at(8), updateId: 'upd-mc-2' };
+  const lc = scanOnly([first, replay]);
+  assert.equal(srel(lc, 'mc.r1/r1').settlements, 1);
+});

@@ -14,13 +14,14 @@ import { dirname } from 'node:path';
 interface StoreShape {
   activatedAt: Record<string, string>;
   names: Record<string, string>;
+  replacements: Record<string, string>;
   creates: Array<{ payer: string; at: number; streamId: string }>;
 }
 
 const CREATE_HISTORY_MS = 24 * 60 * 60 * 1000;
 
 export class DistributionStore {
-  private state: StoreShape = { activatedAt: {}, names: {}, creates: [] };
+  private state: StoreShape = { activatedAt: {}, names: {}, replacements: {}, creates: [] };
 
   constructor(private readonly file: string | undefined) {
     if (file) acquireStateLock(file);
@@ -29,6 +30,7 @@ export class DistributionStore {
       this.state = {
         activatedAt: parsed.activatedAt ?? {},
         names: parsed.names ?? {},
+        replacements: parsed.replacements ?? {},
         creates: Array.isArray(parsed.creates) ? parsed.creates : [],
       };
     }
@@ -51,6 +53,20 @@ export class DistributionStore {
   setName(streamId: string, name: string): void {
     if (this.state.names[streamId] === name) return;
     this.state.names[streamId] = name;
+    this.persist();
+  }
+
+  replacedBy(streamId: string): string | undefined {
+    return this.state.replacements[streamId];
+  }
+
+  replaces(streamId: string): string | undefined {
+    return Object.entries(this.state.replacements).find(([, next]) => next === streamId)?.[0];
+  }
+
+  setReplacement(previous: string, next: string): void {
+    if (this.state.replacements[previous] === next) return;
+    this.state.replacements[previous] = next;
     this.persist();
   }
 

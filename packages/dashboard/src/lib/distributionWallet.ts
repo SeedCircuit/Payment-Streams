@@ -2,6 +2,7 @@ import type {
   CantonStreamsApi,
   DistributionAccount,
   DistributionRecord,
+  PreparedBatchFunding,
   PreparedDistributionFunding,
 } from '../api/client.js';
 import Decimal from 'decimal.js';
@@ -21,6 +22,23 @@ export interface DistributionFundingSubmission {
   readonly updateId?: string;
   readonly confirmation: 'confirmed' | 'pending';
   readonly settlementLegs: PreparedDistributionFunding['settlementLegs'];
+}
+
+export interface FundBatchParams {
+  readonly batchId: string;
+  readonly payerParty: string;
+  readonly periods: number;
+  readonly settlementDeadline: Date;
+  readonly instrumentId: { readonly admin: string; readonly id: string };
+  readonly holdingTemplateId?: string;
+}
+
+export interface BatchFundingSubmission {
+  readonly fundingId: string;
+  readonly updateId?: string;
+  readonly confirmation: 'confirmed' | 'pending';
+  readonly committedAmount: string;
+  readonly members: PreparedBatchFunding['members'];
 }
 
 export interface DistributionRecipientAuthorizationSubmission {
@@ -91,6 +109,44 @@ export async function fundDistributionWithWallet(
     updateId,
     confirmation: updateId ? 'confirmed' : 'pending',
     settlementLegs: prepared.settlementLegs,
+  };
+}
+
+export async function fundBatchWithWallet(
+  client: CantonStreamsApi,
+  params: FundBatchParams,
+): Promise<BatchFundingSubmission> {
+  if (!params.batchId) {
+    throw new Error('Missing batch id.');
+  }
+  if (!Number.isSafeInteger(params.periods) || params.periods < 1) {
+    throw new Error('Funding runway must be at least one whole period.');
+  }
+  const holdings = await readPayerHoldings(params.payerParty, {
+    instrumentId: params.instrumentId.id,
+    instrumentAdmin: params.instrumentId.admin,
+    holdingTemplateId: params.holdingTemplateId,
+  });
+  const prepared = await client.prepareBatchFunding(params.batchId, {
+    settlementDeadline: params.settlementDeadline.toISOString(),
+    inputHoldingCids: holdings.map((holding) => holding.cid),
+    periods: params.periods,
+  });
+  const response = await submitAndWait([prepared.command], params.payerParty, {
+    disclosedContracts: prepared.disclosedContracts,
+    commandId: await stableCommandId('batch-funding', `${params.batchId}|${prepared.fundingId}`),
+  });
+  const submitError = walletSubmitError(response);
+  if (submitError) {
+    throw new Error(`Wallet rejected batch funding: ${submitError}`);
+  }
+  const updateId = extractUpdateId(response);
+  return {
+    fundingId: prepared.fundingId,
+    updateId,
+    confirmation: updateId ? 'confirmed' : 'pending',
+    committedAmount: prepared.committedAmount,
+    members: prepared.members,
   };
 }
 

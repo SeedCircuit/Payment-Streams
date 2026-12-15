@@ -6,6 +6,7 @@ import type {
 } from '../api/client.js';
 import {
   authorizeDistributionReceiptWithWallet,
+  fundBatchWithWallet,
   fundDistributionWithWallet,
 } from './distributionWallet.js';
 import { submitAndWait } from './hostedWalletLedger.js';
@@ -114,6 +115,64 @@ describe('distribution wallet orchestration', () => {
     expect(vi.mocked(submitAndWait).mock.calls[1]![2]?.commandId).toBe(
       vi.mocked(submitAndWait).mock.calls[0]![2]?.commandId,
     );
+  });
+
+  it('funds a per-recipient batch through the batch endpoint', async () => {
+    vi.mocked(readPayerHoldings).mockResolvedValue([{ cid: 'holding-cid', amount: 500 }]);
+    const prepareBatchFunding = vi.fn().mockResolvedValue({
+      command: { ExerciseCommand: { choice: 'AllocationFactory_Allocate' } },
+      disclosedContracts: [{ contractId: 'rules-cid' }],
+      fundingId: 'batch-1:funding:1',
+      committedAmount: '120.0000000000',
+      members: [
+        { streamId: 'batch-1.r1', amount: '60.0000000000' },
+        { streamId: 'batch-1.r2', amount: '60.0000000000' },
+      ],
+    });
+    const client = { prepareBatchFunding } as unknown as CantonStreamsApi;
+    const params = {
+      batchId: 'batch-1',
+      payerParty: payer,
+      periods: 6,
+      settlementDeadline: new Date('2026-10-20T00:00:00Z'),
+      instrumentId: { admin: 'CoinAdmin::abcdef12', id: 'Amulet' },
+    };
+
+    const result = await fundBatchWithWallet(client, params);
+
+    expect(readPayerHoldings).toHaveBeenCalledWith(payer, {
+      instrumentId: 'Amulet',
+      instrumentAdmin: 'CoinAdmin::abcdef12',
+      holdingTemplateId: undefined,
+    });
+    expect(prepareBatchFunding).toHaveBeenCalledWith('batch-1', {
+      settlementDeadline: '2026-10-20T00:00:00.000Z',
+      inputHoldingCids: ['holding-cid'],
+      periods: 6,
+    });
+    expect(result).toMatchObject({
+      fundingId: 'batch-1:funding:1',
+      committedAmount: '120.0000000000',
+      confirmation: 'confirmed',
+    });
+    await fundBatchWithWallet(client, params);
+    expect(vi.mocked(submitAndWait).mock.calls[1]![2]?.commandId).toBe(
+      vi.mocked(submitAndWait).mock.calls[0]![2]?.commandId,
+    );
+  });
+
+  it('rejects a batch funding runway below one period', async () => {
+    const client = {} as CantonStreamsApi;
+    await expect(
+      fundBatchWithWallet(client, {
+        batchId: 'batch-1',
+        payerParty: payer,
+        periods: 0,
+        settlementDeadline: new Date('2026-10-20T00:00:00Z'),
+        instrumentId: { admin: 'CoinAdmin::abcdef12', id: 'Amulet' },
+      }),
+    ).rejects.toThrow('at least one whole period');
+    expect(readPayerHoldings).not.toHaveBeenCalled();
   });
 
   it('rejects receipt authorization by a different party', async () => {

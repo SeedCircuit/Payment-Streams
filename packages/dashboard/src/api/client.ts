@@ -50,6 +50,17 @@ import {
  * (e.g. choices needing signatures beyond the connected party).
  * Surfaced to the user via the mutation handler.
  */
+export class ApiRequestError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly reason?: string,
+  ) {
+    super(message);
+    this.name = 'ApiRequestError';
+  }
+}
+
 export class HostedWalletWriteUnsupportedError extends Error {
   constructor(action: string, reason?: string) {
     super(
@@ -292,7 +303,12 @@ export class CantonStreamsApi {
         }
         err = { error: text || res.statusText };
       }
-      throw new Error((err as { error?: string }).error ?? `HTTP ${res.status}`);
+      const body = err as { error?: string; reason?: string };
+      throw new ApiRequestError(
+        body.error ?? `HTTP ${res.status}`,
+        res.status,
+        typeof body.reason === 'string' ? body.reason : undefined,
+      );
     }
 
     return res.json() as Promise<T>;
@@ -833,6 +849,92 @@ export class CantonStreamsApi {
       'POST',
       `/api/distributions/${encodeURIComponent(contractId)}/prepare-funding`,
       params,
+    );
+  }
+
+  async stopDistributionMember(contractId: string): Promise<StopDistributionMemberResult> {
+    return this.request<StopDistributionMemberResult>(
+      'POST',
+      `/api/distributions/${encodeURIComponent(contractId)}/cancel`,
+      {},
+    );
+  }
+
+  async pauseDistribution(contractId: string): Promise<DistributionUpdateResult> {
+    return this.request<DistributionUpdateResult>(
+      'POST',
+      `/api/distributions/${encodeURIComponent(contractId)}/pause`,
+      {},
+    );
+  }
+
+  async resumeDistribution(contractId: string): Promise<DistributionUpdateResult> {
+    return this.request<DistributionUpdateResult>(
+      'POST',
+      `/api/distributions/${encodeURIComponent(contractId)}/resume`,
+      {},
+    );
+  }
+
+  async changeDistributionAmount(
+    contractId: string,
+    amountPerPeriod: string,
+  ): Promise<ChangeDistributionAmountResult> {
+    const amount = amountPerPeriod.trim();
+    if (!/^\d+(\.\d{1,10})?$/.test(amount) || !/[1-9]/.test(amount)) {
+      throw new Error('Enter an amount per period greater than zero, with at most 10 decimals.');
+    }
+    try {
+      return await this.request<ChangeDistributionAmountResult>(
+        'POST',
+        `/api/distributions/${encodeURIComponent(contractId)}/change-amount`,
+        { amountPerPeriod: amount },
+      );
+    } catch (err) {
+      if (err instanceof ApiRequestError && err.reason === 'insufficient_reserve') {
+        throw new ApiRequestError(
+          err.message && err.message !== `HTTP ${err.status}`
+            ? err.message
+            : 'Not enough unused funds are reserved for this increase. Lower the amount or fund the batch again.',
+          err.status,
+          err.reason,
+        );
+      }
+      if (err instanceof ApiRequestError && err.reason === 'distribution_closed') {
+        throw new ApiRequestError(
+          'Payments to this recipient have already ended, so the amount can no longer be changed.',
+          err.status,
+          err.reason,
+        );
+      }
+      throw err;
+    }
+  }
+
+  async prepareBatchFunding(
+    batchId: string,
+    params: PrepareBatchFundingParams,
+  ): Promise<PreparedBatchFunding> {
+    return this.request<PreparedBatchFunding>(
+      'POST',
+      `/api/batches/${encodeURIComponent(batchId)}/prepare-funding`,
+      params,
+    );
+  }
+
+  async setBatchState(batchId: string, action: 'pause' | 'resume'): Promise<BatchStateResult> {
+    return this.request<BatchStateResult>(
+      'POST',
+      `/api/batches/${encodeURIComponent(batchId)}/state`,
+      { action },
+    );
+  }
+
+  async cancelBatch(batchId: string): Promise<CancelBatchResult> {
+    return this.request<CancelBatchResult>(
+      'POST',
+      `/api/batches/${encodeURIComponent(batchId)}/cancel`,
+      {},
     );
   }
 
@@ -1500,6 +1602,9 @@ export interface DistributionRecord {
   readonly ownAmountPerPeriod?: string;
   readonly ownSettledTotal?: string;
   readonly name?: string;
+  readonly batchId?: string;
+  readonly replacedBy?: string;
+  readonly replaces?: string;
 }
 
 export interface CreateBatchStreamParams {
@@ -1515,12 +1620,63 @@ export interface CreateBatchStreamParams {
   readonly name?: string;
 }
 
+export interface BatchMemberRef {
+  readonly streamId: string;
+  readonly legId: string;
+  readonly receiver: string;
+}
+
 export interface CreateBatchStreamResult {
   readonly streamId: string;
+  readonly batchId?: string;
+  readonly members?: readonly BatchMemberRef[];
+  readonly name?: string;
   readonly updateId?: string;
   readonly contractId?: string;
   readonly existing?: boolean;
   readonly periods?: number;
+}
+
+export interface StopDistributionMemberResult {
+  readonly streamId: string;
+  readonly state: 'stopped';
+  readonly refund: 'now' | 'next_payment' | 'none';
+  readonly refundAmount?: string;
+}
+
+export interface DistributionUpdateResult {
+  readonly updateId: string;
+}
+
+export interface ChangeDistributionAmountResult {
+  readonly oldStreamId: string;
+  readonly newStreamId: string;
+  readonly amountPerPeriod: string;
+  readonly periods: number;
+  readonly startTime: string;
+}
+
+export interface BatchStateResult {
+  readonly updated: readonly string[];
+}
+
+export interface CancelBatchResult {
+  readonly cancelled: readonly string[];
+  readonly released: readonly string[];
+}
+
+export interface PrepareBatchFundingParams {
+  readonly settlementDeadline: string;
+  readonly inputHoldingCids: readonly string[];
+  readonly periods?: number;
+}
+
+export interface PreparedBatchFunding {
+  readonly command: Record<string, unknown>;
+  readonly disclosedContracts: ReadonlyArray<Record<string, unknown>>;
+  readonly fundingId: string;
+  readonly committedAmount: string;
+  readonly members: ReadonlyArray<{ readonly streamId: string; readonly amount: string }>;
 }
 
 export interface CancelBatchStreamResult {

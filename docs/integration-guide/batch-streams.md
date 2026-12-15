@@ -7,6 +7,10 @@ creates it in the dashboard, reserves the funds as a Token Standard V2
 allocation, and each recipient authorizes receipt once. The operator then
 settles every period as it falls due.
 
+Each recipient is its own stream inside the batch. A recipient starts being
+paid as soon as it authorizes, without waiting for the others, and the payer
+can pause, stop or change one recipient without touching the rest.
+
 Funds never leave the payer's wallet until a period is paid. The operator is
 the allocation's executor; it can settle a due period or release the
 reservation, and nothing else.
@@ -15,20 +19,24 @@ reservation, and nothing else.
 
 | Step | Who | What happens |
 | ---- | --- | ------------ |
-| Create | Payer | `POST /api/distributions` records recipients, amounts and schedule. No funds move. |
-| Fund | Payer | The payer's wallet creates one V2 allocation for the periods being funded. The amount is locked in the payer's wallet. |
-| Invite | Payer | The dashboard shows an invite link per recipient: `/distributions/invite/<streamId>`. |
-| Authorize | Recipient | The recipient's wallet creates a receiver-side allocation. This moves no tokens. |
-| Activate | Operator | Once every recipient has authorized, the batch becomes active. |
-| Settle | Operator | Each due period is paid atomically to all recipients with `SettlementFactory_SettleBatch`. |
-| Close | — | After the last funded period is paid the record returns to awaiting funding with every scheduled period paid; the dashboard shows it as completed. |
+| Create | Payer | `POST /api/distributions` records one stream per recipient (`<batchId>.r1`, `<batchId>.r2`, …) in one transaction. No funds move. |
+| Fund | Payer | `POST /api/batches/:batchId/prepare-funding`: the payer's wallet creates one V2 allocation for every recipient and every funded period. The amount is locked in the payer's wallet. |
+| Invite | Payer | The dashboard shows an invite link per recipient: `/distributions/invite/<batchId>.rN`. |
+| Authorize | Recipient | The recipient's wallet creates a receiver-side allocation for its own stream. This moves no tokens. |
+| Activate | Operator | That recipient's stream becomes active. The others are not affected. |
+| Settle | Operator | Each tick, one `SettlementFactory_SettleBatch` pays every active recipient whose period has fallen due, from the shared allocation. |
+| Close | — | A recipient whose funded periods are all paid shows as finished; the batch completes when every recipient has. |
 
 Payments are stepped: each recipient receives its full amount at the end of
 each period. The dashboard's running "due so far" figure is an estimate.
 
-Periods that fall due before everyone has authorized are paid in catch-up once
-the batch activates, as long as that happens before the funding deadline. After
-the deadline the payer must fund again.
+Periods that fall due before a recipient authorizes are paid to it in catch-up
+once it does, as long as that happens before the funding deadline. A batch is
+funded once; to pay more periods, create a new batch.
+
+Batches created before per-recipient streams are a single record with every
+recipient on it. They keep the old behaviour: they activate only when everyone
+has authorized and are paid all together.
 
 ## Creating a batch stream
 
@@ -86,10 +94,40 @@ and metadata of every Canton Coin transfer. Do not use Canton Coin for payroll
 that must stay confidential between recipients. Assets whose registry uses the
 default settlement observers keep each recipient to its own leg on the ledger.
 
+## Managing one recipient
+
+The payer (or the service token) can act on one recipient's stream by its
+contract id:
+
+| Route | Effect |
+| ----- | ------ |
+| `POST /api/distributions/:id/pause` | Holds payments to this recipient. Periods that fall due while paused are paid in catch-up after resume, while the funding lasts. |
+| `POST /api/distributions/:id/resume` | Resumes payments. |
+| `POST /api/distributions/:id/cancel` | Stops this recipient. Its unpaid share returns to the payer. |
+| `POST /api/distributions/:id/change-amount` | `{ "amountPerPeriod": "4" }` replaces this recipient's stream with a new one for the remaining periods. |
+| `POST /api/batches/:batchId/state` | `{ "action": "pause" }` or `"resume"` for every recipient at once. |
+
+Stopping a recipient answers with `refund`:
+
+- `now`: no other recipient holds funds, so the whole remaining reservation was
+  released at once;
+- `next_payment`: other recipients are still being paid from the same
+  allocation, so this recipient's share is returned to the payer's wallet with
+  the next payment to anyone;
+- `none`: nothing of this recipient's was left.
+
+Changing an amount cancels the old stream and creates `<batchId>.rN-2` starting
+at the next unpaid period. The recipient must authorize again (the old invite
+link stops working) because its authorization names the amount. A lower amount
+always fits; a higher one must fit in the reservation not already promised to
+other recipients, or the proxy answers `409 insufficient_reserve`.
+
 ## Cancelling and recovering funds
 
-`POST /api/distributions/:id/cancel` is open to the payer and to the service
-token. The proxy:
+`POST /api/batches/:batchId/cancel` cancels a whole batch, and
+`POST /api/distributions/:id/cancel` cancels a batch created before
+per-recipient streams. Both are open to the payer and to the service token. The
+proxy:
 
 1. lists every live allocation of the batch (the payer's and each recipient's);
 2. cancels each one as the operator with `Allocation_Cancel`, using the
@@ -125,6 +163,17 @@ payment is therefore either made and counted, with the rest refunded, or not
 made at all.
 
 ## Recording a settlement
+
+For per-recipient batches the operator calls
+`POST /api/batches/:batchId/prepare-settlement`, submits the result, and
+records it with `POST /api/batches/:batchId/record-settlement`. Each transfer
+leg names its recipient's stream (`cantonstreams.dev/stream-id`), and
+`cantonstreams.dev/leg-periods` (for example `r1:3,r2:1`) gives each
+recipient's period. Every recipient paid is checked as below and recorded in
+one transaction. `POST /api/batches/:batchId/reconcile` recovers a payment that
+committed but was never recorded, cancels recipients that withdrew their
+authorization, and releases the batch once its allocation is gone or past its
+deadline.
 
 The proxy records a payment only from the committed ledger transaction.
 `POST /api/distributions/:id/record-settlement` takes the settlement's update
@@ -222,6 +271,13 @@ An unavailable operator delays payments; it does not lose or repeat them.
 Periods that fell due while it was down are settled in order when it returns,
 as long as the reservation has not ended, and a settlement that committed
 before a crash is recorded by reconcile rather than submitted again.
+
+## Ledger traffic
+
+Every recipient has its own record, so recording a period updates one record
+per recipient paid (in one transaction), and pausing, stopping or changing a
+recipient adds a transaction or two each. A batch costs somewhat more traffic
+than one shared record, which matters on MainNet when traffic is bought.
 
 ## Single instance
 

@@ -6,7 +6,9 @@ import type {
 } from '../api/client.js';
 import {
   authorizeDistributionReceiptWithWallet,
+  fundBatchWithWallet,
   fundDistributionWithWallet,
+  type FundBatchParams,
 } from '../lib/distributionWallet.js';
 import { useCantonClient } from './useCantonClient.js';
 
@@ -72,4 +74,59 @@ export function useCancelDistribution() {
       void queryClient.invalidateQueries({ queryKey: ['distributions'] });
     },
   });
+}
+
+function useDistributionMutation<TParams, TResult>(
+  run: (client: NonNullable<ReturnType<typeof useCantonClient>>, params: TParams) => Promise<TResult>,
+) {
+  const client = useCantonClient();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (params: TParams) => run(client!, params),
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: ['distributions'] });
+    },
+  });
+}
+
+export function useFundBatch() {
+  return useDistributionMutation((client, params: FundBatchParams) =>
+    fundBatchWithWallet(client, params),
+  );
+}
+
+export function usePauseDistribution() {
+  return useDistributionMutation((client, contractId: string) =>
+    client.pauseDistribution(contractId),
+  );
+}
+
+export function useResumeDistribution() {
+  return useDistributionMutation((client, contractId: string) =>
+    client.resumeDistribution(contractId),
+  );
+}
+
+export function useStopDistributionMember() {
+  return useDistributionMutation((client, contractId: string) =>
+    client.stopDistributionMember(contractId),
+  );
+}
+
+export function useChangeDistributionAmount() {
+  return useDistributionMutation(
+    (client, params: { contractId: string; amountPerPeriod: string }) =>
+      client.changeDistributionAmount(params.contractId, params.amountPerPeriod),
+  );
+}
+
+export function useSetBatchState() {
+  return useDistributionMutation(
+    (client, params: { batchId: string; action: 'pause' | 'resume' }) =>
+      client.setBatchState(params.batchId, params.action),
+  );
+}
+
+export function useCancelBatch() {
+  return useDistributionMutation((client, batchId: string) => client.cancelBatch(batchId));
 }

@@ -45,6 +45,7 @@ const RULES: Array<[RegExp, Feature]> = [
   [/^\/api\/v1\/streams(\/|$)/, 'v1'],
   [/^\/api\/v1\/received(\/|$)/, 'inbox'],
   [/^\/api\/distributions(\/|$)/, 'distributions'],
+  [/^\/api\/batches(\/|$)/, 'distributions'],
 ];
 
 export function featureForPath(path: string): Feature | null {
