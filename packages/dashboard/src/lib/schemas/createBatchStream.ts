@@ -41,11 +41,23 @@ export type BatchStreamValidation =
     }
   | { readonly ok: false; readonly errors: Readonly<Record<string, string>> };
 
+function configuredMinPeriodSeconds(): number {
+  const configured = Number(import.meta.env.VITE_BATCH_MIN_PERIOD_SECONDS ?? 300);
+  return Number.isSafeInteger(configured) && configured >= 60 ? configured : 300;
+}
+
+export function describePeriod(seconds: number): string {
+  if (seconds % 86_400 === 0) return seconds === 86_400 ? '1 day' : `${seconds / 86_400} days`;
+  if (seconds % 3_600 === 0) return seconds === 3_600 ? '1 hour' : `${seconds / 3_600} hours`;
+  if (seconds % 60 === 0) return seconds === 60 ? '1 minute' : `${seconds / 60} minutes`;
+  return `${seconds} seconds`;
+}
+
 export const BATCH_LIMITS = {
   maxNameLength: 80,
   maxRecipients: 25,
   maxPeriods: 52,
-  minPeriodSeconds: 300,
+  minPeriodSeconds: configuredMinPeriodSeconds(),
   maxPeriodSeconds: 31 * 86_400,
   startSkewMs: 5 * 60_000,
   maxStartAheadMs: 30 * 86_400_000,
@@ -126,7 +138,7 @@ export function validateBatchStream(
     periodSeconds < BATCH_LIMITS.minPeriodSeconds ||
     periodSeconds > BATCH_LIMITS.maxPeriodSeconds
   ) {
-    errors['period'] = 'Pay every 5 minutes at the shortest and every 31 days at the longest';
+    errors['period'] = `Pay every ${describePeriod(BATCH_LIMITS.minPeriodSeconds)} at the shortest and every ${describePeriod(BATCH_LIMITS.maxPeriodSeconds)} at the longest`;
   }
   const periods = Number(draft.periods);
   if (!Number.isSafeInteger(periods) || periods < 1 || periods > BATCH_LIMITS.maxPeriods) {

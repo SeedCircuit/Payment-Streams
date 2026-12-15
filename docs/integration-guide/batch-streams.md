@@ -47,7 +47,9 @@ A signed-in payer can create a batch stream for itself. The proxy:
   decimal places and no more than the asset allows;
 - requires distinct recipients, none of them the payer, at most 25;
 - assigns leg ids `r1`…`rn` and computes the gross amount per period itself;
-- requires a period of at least 5 minutes, a start no more than 5 minutes in the
+- requires a period of at least 5 minutes (`PROXY_BATCH_MIN_PERIOD_SECONDS`, never
+  below 60; build the dashboard with the same `VITE_BATCH_MIN_PERIOD_SECONDS`) and at
+  most 31 days, a start no more than 5 minutes in the
   past, and an end that is a whole number of periods (1 to 52) after the start;
 - forces allocation-backed funding;
 - accepts only assets with a configured distribution registry.

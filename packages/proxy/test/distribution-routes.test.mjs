@@ -1487,3 +1487,29 @@ test('amount changes can be turned off for a deployment', async () => {
     await restartProxy();
   }
 });
+
+test('the shortest period is 5 minutes unless the deployment allows 1 minute', async () => {
+  const payer = 'minute-payer::1220abcdef01';
+  const minute = () => {
+    const start = new Date(Date.now() + 60_000);
+    return batch({ periodSeconds: 60, startTime: start.toISOString(), endTime: new Date(start.getTime() + 3 * 60_000).toISOString() });
+  };
+  const refused = await call('POST', '/api/distributions', { party: payer, body: minute() });
+  assert.equal(refused.status, 400);
+  assert.match(refused.body.error, /every 5 minutes at the shortest and every 31 days at the longest/);
+  proxyEnv.PROXY_BATCH_MIN_PERIOD_SECONDS = '60';
+  const limit = proxyEnv.PROXY_DISTRIBUTION_DAILY_CREATE_LIMIT;
+  proxyEnv.PROXY_DISTRIBUTION_DAILY_CREATE_LIMIT = '100';
+  await restartProxy();
+  try {
+    const accepted = await call('POST', '/api/distributions', { party: payer, body: minute() });
+    assert.equal(accepted.status, 201, JSON.stringify(accepted.body));
+    assert.equal(accepted.body.periods, 3);
+    const tooShort = await call('POST', '/api/distributions', { party: payer, body: batch({ periodSeconds: 30, endTime: undefined }) });
+    assert.equal(tooShort.status, 400);
+  } finally {
+    delete proxyEnv.PROXY_BATCH_MIN_PERIOD_SECONDS;
+    proxyEnv.PROXY_DISTRIBUTION_DAILY_CREATE_LIMIT = limit;
+    await restartProxy();
+  }
+});

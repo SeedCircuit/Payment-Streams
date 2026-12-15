@@ -715,8 +715,20 @@ export function changeDistributionStateViaJson(
   );
 }
 
+function minPeriodSeconds(): number {
+  const configured = Number(process.env['PROXY_BATCH_MIN_PERIOD_SECONDS'] ?? 300);
+  return Number.isSafeInteger(configured) && configured >= 60 ? configured : 300;
+}
+
+function describeSeconds(seconds: number): string {
+  if (seconds % 86_400 === 0) return seconds === 86_400 ? '1 day' : `${seconds / 86_400} days`;
+  if (seconds % 3_600 === 0) return seconds === 3_600 ? '1 hour' : `${seconds / 3_600} hours`;
+  if (seconds % 60 === 0) return seconds === 60 ? '1 minute' : `${seconds / 60} minutes`;
+  return `${seconds} seconds`;
+}
+
 export const SELF_SERVE_LIMITS = {
-  minPeriodSeconds: 300,
+  minPeriodSeconds: minPeriodSeconds(),
   maxPeriodSeconds: 31 * 86_400,
   maxPeriods: 52,
   maxLegs: 25,
@@ -799,7 +811,7 @@ export function validateSelfServeDistribution(
     input.periodSeconds > SELF_SERVE_LIMITS.maxPeriodSeconds
   ) {
     throw invalidBatch(
-      `Period must be between ${SELF_SERVE_LIMITS.minPeriodSeconds} seconds and ${SELF_SERVE_LIMITS.maxPeriodSeconds / 86_400} days`,
+      `Pay every ${describeSeconds(SELF_SERVE_LIMITS.minPeriodSeconds)} at the shortest and every ${describeSeconds(SELF_SERVE_LIMITS.maxPeriodSeconds)} at the longest`,
     );
   }
   const start = input.startTime.getTime();
