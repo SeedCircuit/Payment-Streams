@@ -8,6 +8,8 @@ import {
   memberStatus,
   parseMemberStreamId,
   replacementOf,
+  scheduledStart,
+  startsIn,
 } from './batchGroups.js';
 
 const payer = 'payer::1220aaaa';
@@ -245,5 +247,20 @@ describe('memberActions', () => {
     expect(memberActions(member('b', 'r1', { status: 'DistributionCancelled' }))).toEqual(none);
     expect(memberActions(member('b', 'r1', { status: 'DistributionCompleted' }))).toEqual(none);
     expect(memberActions(member('b', 'r1', { status: 'DistributionActive', replacedBy: 'b.r1-2' }))).toEqual(none);
+  });
+});
+
+describe('scheduledStart', () => {
+  const start = Date.parse('2026-12-11T07:00:00.000Z');
+
+  it('is the start time while every active recipient is still waiting for it', () => {
+    const members = [member('b', 'r1', { status: 'DistributionActive' }), member('b', 'r2')];
+    expect(scheduledStart(members, start - 120_000)?.toISOString()).toBe('2026-12-11T07:00:00.000Z');
+    expect(startsIn(new Date(start), start - 120_000)).toBe('in 2 min');
+  });
+
+  it('is undefined once the schedule has started or nobody is active', () => {
+    expect(scheduledStart([member('b', 'r1', { status: 'DistributionActive' })], start + 1_000)).toBeUndefined();
+    expect(scheduledStart([member('b', 'r1')], start - 120_000)).toBeUndefined();
   });
 });

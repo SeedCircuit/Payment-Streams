@@ -21,8 +21,11 @@ import {
   memberActions,
   memberAmount,
   memberNeedsFunding,
+  memberNotStarted,
   memberStatus,
   replacementOf,
+  scheduledStart,
+  startsIn,
   type BatchGroup,
   type MemberStatus,
 } from '../../lib/batchGroups.js';
@@ -36,6 +39,7 @@ import {
 } from '../../lib/distributionSchedule.js';
 import { Modal } from '../common/index.js';
 import { StatusBadge } from '../primitives/StatusBadge.js';
+import { useNow } from '../primitives/useNow.js';
 import {
   FundingBalance,
   Metric,
@@ -125,6 +129,8 @@ export function MemberBatchCard({
   const unit = instrumentLabel(first.instrumentId.id);
   const status = batchStatus(members);
   const totals = batchTotals(members);
+  const now = useNow(15_000);
+  const startsAt = status === 'Active' ? scheduledStart(members, now) : undefined;
   const scheduled = scheduledPeriods(first);
   const closed = status === 'Finished' || status === 'Cancelled';
   const unfunded = members.filter(memberNeedsFunding);
@@ -258,24 +264,32 @@ export function MemberBatchCard({
             {formatWhen(first.startTime)}
           </div>
         </div>
-        <StatusBadge status={BATCH_STATUS_LABEL[status]} />
+        <StatusBadge status={startsAt ? 'Scheduled' : BATCH_STATUS_LABEL[status]} />
       </div>
 
       {!closed && (
         <p style={{ margin: '12px 0 0', fontSize: 12, color: 'var(--fg-3)' }}>
           {status === 'NeedsFunding' && 'Fund the batch, then send each recipient their invite link. '}
-          Each recipient starts receiving payments as soon as they authorize.
+          {startsAt
+            ? `Payments start ${formatWhen(startsAt)} (${startsIn(startsAt, now)}). Each payment is made at the end of its period.`
+            : 'Each recipient starts receiving payments as soon as they authorize.'}
         </p>
       )}
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10, margin: '16px 0' }}>
+        {startsAt && <Metric label="Starts" value={startsIn(startsAt, now)} emphasis mono={false} />}
         {status === 'Active' && totals.nextPaymentAt && (
-          <Metric label="Next payment" value={formatWhen(totals.nextPaymentAt)} emphasis mono={false} />
+          <Metric label={startsAt ? 'First payment' : 'Next payment'} value={formatWhen(totals.nextPaymentAt)} emphasis={!startsAt} mono={false} />
         )}
         {!closed && <Metric label="Per period" value={`${trim(totals.perPeriod)} ${unit}`} emphasis={status === 'Active'} />}
         <Metric label="Total paid" value={`${trim(totals.paid)} ${unit}`} />
         {!closed && <Metric label="Remaining reserved" value={`${trim(totals.reserved)} ${unit}`} />}
-        {!closed && <Metric label="Recipients being paid" value={`${totals.activeCount} of ${totals.liveCount}`} />}
+        {!closed && (
+          <Metric
+            label={startsAt ? 'Recipients ready' : 'Recipients being paid'}
+            value={`${totals.activeCount} of ${totals.liveCount}`}
+          />
+        )}
       </div>
 
       {!closed && reservationEnds && (
@@ -306,7 +320,9 @@ export function MemberBatchCard({
             const replaced = state === 'Replaced';
             const chipLabel = replaced && replacement
               ? `Replaced → ${trim(memberAmount(replacement))} ${unit}`
-              : MEMBER_STATUS_LABEL[state];
+              : memberNotStarted(record, now)
+                ? 'Scheduled'
+                : MEMBER_STATUS_LABEL[state];
             const busy =
               (pause.isPending && pause.variables === record.contractId) ||
               (resume.isPending && resume.variables === record.contractId);
@@ -341,7 +357,7 @@ export function MemberBatchCard({
                   {trim(memberAmount(record))} {unit}
                 </span>
                 <span role="cell">
-                  <StatusChip label={chipLabel} tone={chipTone(state)} />
+                  <StatusChip label={chipLabel} tone={memberNotStarted(record, now) ? 'muted' : chipTone(state)} />
                 </span>
                 <span role="cell" className="mono" style={{ color: 'var(--fg-2)' }}>
                   {trim(new Decimal(record.totalGrossSettled ?? 0))} {unit}

@@ -3,8 +3,9 @@ import { useNavigate } from 'react-router';
 import { WalletCards } from 'lucide-react';
 import type { DistributionAccount, DistributionRecord } from '../../api/client.js';
 import { displayName, fmtAmount, instrumentLabel } from '../../lib/format.js';
-import { MEMBER_STATUS_LABEL, memberStatus } from '../../lib/batchGroups.js';
-import { cadence, formatSpan, isAuthorized, scheduledPeriods } from '../../lib/distributionSchedule.js';
+import { MEMBER_STATUS_LABEL, memberNotStarted, memberStatus, startsIn } from '../../lib/batchGroups.js';
+import { cadence, formatSpan, isAuthorized, nextPayment, scheduledPeriods } from '../../lib/distributionSchedule.js';
+import { useNow } from '../primitives/useNow.js';
 import { Metric, StatusChip, formatWhen } from './shared.js';
 
 export function MemberRecipientCard({
@@ -28,6 +29,9 @@ export function MemberRecipientCard({
   const unit = instrumentLabel(record.instrumentId.id);
   const status = memberStatus(record);
   const scheduled = scheduledPeriods(record);
+  const now = useNow(15_000);
+  const notStarted = memberNotStarted(record, now);
+  const firstPayment = notStarted ? nextPayment(record)?.at : undefined;
   const pending =
     record.status === 'AwaitingRecipients' && !record.replacedBy
       ? record.legs.filter((leg) => leg.receiver.owner === party && !isAuthorized(record, leg.receiver))
@@ -59,8 +63,8 @@ export function MemberRecipientCard({
           </div>
         </div>
         <StatusChip
-          label={MEMBER_STATUS_LABEL[status]}
-          tone={status === 'Active' || status === 'Finished' ? 'good' : status === 'Paused' ? 'warn' : status === 'Stopped' ? 'danger' : 'muted'}
+          label={notStarted ? 'Scheduled' : MEMBER_STATUS_LABEL[status]}
+          tone={notStarted ? 'muted' : status === 'Active' || status === 'Finished' ? 'good' : status === 'Paused' ? 'warn' : status === 'Stopped' ? 'danger' : 'muted'}
         />
       </div>
 
@@ -81,6 +85,12 @@ export function MemberRecipientCard({
         <p style={{ margin: '10px 0 0', fontSize: 12, color: 'var(--fg-3)' }}>
           Payments start as soon as you authorize; periods already due are paid in catch-up while the
           funding lasts.
+        </p>
+      )}
+      {notStarted && (
+        <p style={{ margin: '10px 0 0', fontSize: 12, color: 'var(--fg-3)' }}>
+          Payments start {formatWhen(record.startTime)} ({startsIn(new Date(record.startTime), now)})
+          {firstPayment ? `; your first payment arrives ${formatWhen(firstPayment)}` : ''}.
         </p>
       )}
       {status === 'Paused' && (

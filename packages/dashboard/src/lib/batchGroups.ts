@@ -45,6 +45,26 @@ export function memberStatus(record: DistributionRecord): MemberStatus {
   return 'AwaitingFunding';
 }
 
+export function memberNotStarted(record: DistributionRecord, now: number): boolean {
+  return memberStatus(record) === 'Active' && Date.parse(record.startTime) > now;
+}
+
+export function scheduledStart(members: readonly DistributionRecord[], now: number): Date | undefined {
+  const active = members.filter((record) => memberStatus(record) === 'Active');
+  if (active.length === 0 || !active.every((record) => memberNotStarted(record, now))) return undefined;
+  return new Date(Math.min(...active.map((record) => Date.parse(record.startTime))));
+}
+
+export function startsIn(at: Date, now: number): string {
+  const seconds = Math.max(0, Math.round((at.getTime() - now) / 1000));
+  if (seconds < 60) return 'in under a minute';
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `in ${minutes} min`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return `in ${hours} h`;
+  return `in ${Math.round(hours / 24)} days`;
+}
+
 export function memberClosed(record: DistributionRecord): boolean {
   const status = memberStatus(record);
   return status === 'Stopped' || status === 'Finished' || status === 'Replaced';

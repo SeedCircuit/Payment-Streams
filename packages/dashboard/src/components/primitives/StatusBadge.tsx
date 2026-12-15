@@ -21,6 +21,13 @@ export function StatusBadge({ status }: StatusBadgeProps) {
       </span>
     );
   }
+  if (status === 'Scheduled') {
+    return (
+      <span className="badge">
+        <Icons.Clock size={11} /> Scheduled
+      </span>
+    );
+  }
   if (status === 'Pending') {
     return (
       <span className="badge warn">
