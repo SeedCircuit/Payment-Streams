@@ -431,7 +431,14 @@ export function resolveWindow({ windowStart, windowEnd, qualifyDays = 30 } = {})
 export function parseLifecycle(doc) {
   if (!doc || doc.version !== 1) throw new Error('LIFECYCLE_FILE: expected version 1');
   if (!Array.isArray(doc.streams)) throw new Error('LIFECYCLE_FILE: streams must be an array');
-  if (!Number.isFinite(toMs(doc.coverage?.toRecordTime))) {
+  if (!doc.coverage || typeof doc.coverage !== 'object') throw new Error('LIFECYCLE_FILE: coverage is required');
+  for (const key of ['toRecordTime', 'snapshotReadAt', 'lastRecordTime']) {
+    const value = doc.coverage[key];
+    if (value !== null && value !== undefined && !Number.isFinite(toMs(value))) {
+      throw new Error(`LIFECYCLE_FILE: coverage.${key} must be a timestamp`);
+    }
+  }
+  if (doc.coverage.complete === true && !Number.isFinite(toMs(doc.coverage.toRecordTime))) {
     throw new Error('LIFECYCLE_FILE: coverage.toRecordTime must be a timestamp');
   }
   for (const s of doc.streams) {
@@ -448,15 +455,40 @@ export function parseLifecycle(doc) {
   return doc;
 }
 
+export function lifecycleCoverageOf(coverage = {}) {
+  const snapshotMs = toMs(coverage.snapshotReadAt);
+  const snapshotOffset = coverage.snapshotOffset ?? null;
+  const recordToMs = toMs(coverage.toRecordTime);
+  const reasons = [];
+  if (coverage.complete !== true) reasons.push(`export_incomplete:${coverage.stoppedReason ?? 'unknown'}`);
+  if (!Number.isFinite(snapshotMs) || snapshotOffset === null) reasons.push('snapshot_unknown');
+  else if (coverage.readThroughOffset === null || coverage.readThroughOffset === undefined
+    || String(coverage.readThroughOffset) !== String(snapshotOffset)) reasons.push('snapshot_not_reached');
+  if (Number.isFinite(snapshotMs) && Number.isFinite(recordToMs) && recordToMs > snapshotMs) reasons.push('coverage_after_snapshot');
+  const complete = reasons.length === 0;
+  return {
+    complete,
+    coveredToMs: complete ? snapshotMs : minOf(toMs(coverage.lastRecordTime), recordToMs, snapshotMs),
+    snapshotOffset,
+    snapshotReadAt: coverage.snapshotReadAt ?? null,
+    readThroughOffset: coverage.readThroughOffset ?? null,
+    stoppedReason: coverage.stoppedReason ?? null,
+    incompleteReasons: [...reasons, ...(complete ? [] : (coverage.incompleteReasons ?? []).map((r) => `export:${r}`))],
+  };
+}
+
 const CLOSING_EVENTS = new Set(['paused', 'cancelled', 'completed']);
 
 export function activeIntervals(events = []) {
   const intervals = [];
   let open;
+  let deadlineMs;
   for (const ev of events) {
     const t = toMs(ev.at);
-    if (ev.type === 'activated' || ev.type === 'resumed') {
-      if (!open) open = { startMs: t, endMs: null, closedBy: null };
+    if (ev.type === 'funded') {
+      deadlineMs = toMs(ev.settlementDeadline);
+    } else if (ev.type === 'activated' || ev.type === 'resumed') {
+      if (!open) open = { startMs: t, endMs: null, closedBy: null, deadlineMs };
     } else if (open && (CLOSING_EVENTS.has(ev.type) || (ev.type === 'settled' && ev.exhausted === true))) {
       open.endMs = t;
       open.closedBy = ev.type === 'settled' ? 'funding_exhausted' : ev.type;
@@ -468,9 +500,41 @@ export function activeIntervals(events = []) {
   return intervals;
 }
 
-const CLOSE_REASONS = { paused: 'paused_in_window', funding_exhausted: 'funding_exhausted_in_window' };
+export function scheduledIntervals(stream) {
+  const startMs = toMs(stream.startTime);
+  const endMs = stream.endTime === null ? Infinity : toMs(stream.endTime);
+  if (!Number.isFinite(startMs) || endMs === undefined) return null;
+  const out = [];
+  for (const i of activeIntervals(stream.events)) {
+    const from = Math.max(i.startMs, startMs);
+    const closes = [
+      [i.endMs ?? Infinity, i.closedBy],
+      [endMs, 'scheduled_end'],
+      ...(Number.isFinite(i.deadlineMs) ? [[i.deadlineMs, 'funding_deadline']] : []),
+    ].sort((a, b) => a[0] - b[0]);
+    const [to, closedBy] = closes[0];
+    if (to <= from) continue;
+    out.push({
+      startMs: from,
+      endMs: Number.isFinite(to) ? to : null,
+      closedBy: Number.isFinite(to) ? closedBy : null,
+      activatedMs: i.startMs,
+      deadlineMs: i.deadlineMs,
+      deadlineUnknown: !Number.isFinite(i.deadlineMs),
+    });
+  }
+  return out;
+}
+
+const CLOSE_REASONS = {
+  paused: 'paused_in_window',
+  funding_exhausted: 'funding_exhausted_in_window',
+  funding_deadline: 'funding_deadline_in_window',
+  scheduled_end: 'scheduled_end_in_window',
+};
 
 export function evaluateActiveThroughout(intervals, window, coverageToMs) {
+  if (intervals === null) return { status: 'fail', reasons: ['invalid_schedule'], interval: null };
   if (!(coverageToMs >= window.startMs)) return { status: 'pending', reasons: ['window_not_elapsed'], interval: null };
   const containing = intervals.filter((i) => i.startMs <= window.startMs).pop();
   if (!containing || (containing.endMs !== null && containing.endMs < window.startMs)) {
@@ -480,11 +544,16 @@ export function evaluateActiveThroughout(intervals, window, coverageToMs) {
       ...(next ? { activatedInWindowAt: iso(next.startMs) } : {}),
     };
   }
-  const interval = { activatedAt: iso(containing.startMs), closedAt: iso(containing.endMs), closedBy: containing.closedBy };
+  const interval = {
+    activatedAt: iso(containing.startMs), closedAt: iso(containing.endMs), closedBy: containing.closedBy,
+    ...(containing.activatedMs !== undefined && containing.activatedMs !== containing.startMs ? { activationRecordedAt: iso(containing.activatedMs) } : {}),
+    ...('deadlineMs' in containing ? { fundingDeadline: iso(containing.deadlineMs) } : {}),
+  };
   if (containing.endMs !== null && containing.endMs < window.endMs) {
     return { status: 'fail', reasons: [CLOSE_REASONS[containing.closedBy] ?? `closed_in_window:${containing.closedBy}`], interval };
   }
-  if (containing.endMs === null && coverageToMs < window.endMs) {
+  if (containing.deadlineUnknown) return { status: 'fail', reasons: ['funding_deadline_unknown'], interval };
+  if (!(coverageToMs >= window.endMs)) {
     return { status: 'pending', reasons: ['window_not_elapsed'], interval };
   }
   return { status: 'pass', reasons: [], interval };
@@ -518,7 +587,7 @@ export function evaluateScheduledSettlements(stream, legId, window, { graceMs = 
   for (const { k, dueMs } of due) {
     const settled = settledBySequence.get(k);
     if (!settled) {
-      (coverageToMs < dueMs + graceMs ? seq.pending : seq.missing).push(k);
+      (coverageToMs >= dueMs + graceMs ? seq.missing : seq.pending).push(k);
       continue;
     }
     (toMs(settled.at) <= dueMs + graceMs ? seq.onTime : seq.late).push(k);
@@ -855,7 +924,8 @@ export function buildLifecycleReport(evidence, opts = {}) {
   const excludedRelationships = [];
   let lifecycleCoverage = null;
   if (window && lifecycle) {
-    const coverageToMs = toMs(lifecycle.coverage.toRecordTime);
+    const exportCoverage = lifecycleCoverageOf(lifecycle.coverage);
+    const coverageToMs = exportCoverage.coveredToMs;
     const scanByUpdateId = new Map(payments.filter((p) => p.kind === 'settle_batch').map((p) => [p.updateId, p]));
     const tagByStream = new Map();
     for (const p of payments) {
@@ -863,7 +933,8 @@ export function buildLifecycleReport(evidence, opts = {}) {
     }
     for (const stream of lifecycle.streams) {
       conflicts.push(...lifecycleConflicts(stream));
-      const active = evaluateActiveThroughout(activeIntervals(stream.events), window, coverageToMs);
+      const conflictSequences = [...new Set(conflicts.filter((c) => c.streamId === stream.streamId).map((c) => c.sequence))].sort((a, b) => a - b);
+      const active = evaluateActiveThroughout(scheduledIntervals(stream), window, coverageToMs);
       const tag = tagByStream.get(stream.streamId) ?? {};
       const attribution = attribute({ sender: stream.payer, integratorMeta: tag.integratorMeta, appMeta: tag.appMeta }, registry);
       const registryApp = registry.get(stream.payer);
@@ -872,14 +943,16 @@ export function buildLifecycleReport(evidence, opts = {}) {
         : featuredApps.has(registryApp) ? 'verified_featured_app' : 'registered_not_featured';
       for (const leg of stream.legs) {
         const scheduled = evaluateScheduledSettlements(stream, leg.legId, window, { graceMs, coverageToMs, scanByUpdateId });
+        const wouldQualify = passes(active) && passes(scheduled);
         const rec = {
           relationship: `${stream.streamId}/${leg.legId}`, streamId: stream.streamId, legId: leg.legId,
           payer: stream.payer, receiver: leg.receiver,
           app: attribution.app, attributedBy: attribution.source, eligibility,
           activeThroughoutWindow: active,
           scheduledSettlementsSucceeded: scheduled,
-          qualifies: passes(active) && passes(scheduled),
-          reasons: [...active.reasons, ...scheduled.reasons],
+          qualifies: wouldQualify && conflictSequences.length === 0,
+          reasons: [...active.reasons, ...scheduled.reasons, ...conflictSequences.map((k) => `unresolved_settlement_conflict:${k}`)],
+          ...(conflictSequences.length ? { unresolvedConflicts: { sequences: conflictSequences, qualifiesIfResolved: wouldQualify } } : {}),
         };
         const exclusion = exclusionReasons(stream.payer, leg.receiver, excludeParties);
         if (exclusion.length) {
@@ -895,8 +968,14 @@ export function buildLifecycleReport(evidence, opts = {}) {
       generatedAt: lifecycle.generatedAt ?? null,
       fromOffset: lifecycle.coverage.fromOffset ?? null,
       toOffset: lifecycle.coverage.toOffset ?? null,
-      toRecordTime: lifecycle.coverage.toRecordTime,
-      complete: lifecycle.coverage.complete === true,
+      snapshotOffset: exportCoverage.snapshotOffset,
+      snapshotReadAt: exportCoverage.snapshotReadAt,
+      readThroughOffset: exportCoverage.readThroughOffset,
+      stoppedReason: exportCoverage.stoppedReason,
+      toRecordTime: lifecycle.coverage.toRecordTime ?? null,
+      coveredTo: iso(coverageToMs),
+      complete: exportCoverage.complete,
+      incompleteReasons: exportCoverage.incompleteReasons,
       coversWindow: coverageToMs >= requiredEndMs,
       streams: lifecycle.streams.length,
       scanStreamsNotInLifecycle: [...new Set(payments.filter((p) => p.kind === 'settle_batch' && p.streamId && !lifecycleStreams.has(p.streamId)).map((p) => p.streamId))],
@@ -910,6 +989,7 @@ export function buildLifecycleReport(evidence, opts = {}) {
   const featuredQualifying = featured.filter((r) => r.qualifies);
   const verifiedApps = [...new Set(featuredQualifying.map((r) => r.app))].sort();
   const ecosystemQualifying = ecosystem.filter((r) => r.qualifies);
+  const conflicted = featured.filter((r) => r.unresolvedConflicts);
 
   let status;
   let reason = null;
@@ -927,6 +1007,7 @@ export function buildLifecycleReport(evidence, opts = {}) {
     if (featured.some((r) => r.activeThroughoutWindow.status === 'pending' || r.scheduledSettlementsSucceeded.status === 'pending')) {
       incompleteReasons.push('relationships_pending');
     }
+    if (conflicted.length) incompleteReasons.push('unresolved_settlement_conflicts');
   }
   const final = status === undefined && incompleteReasons.length === 0;
   const appsMet = final && verifiedApps.length >= targetApps;
@@ -953,6 +1034,12 @@ export function buildLifecycleReport(evidence, opts = {}) {
     collection,
     lifecycleCoverage,
     conflicts,
+    unresolvedConflicts: {
+      policy: 'a relationship with an unresolved settlement conflict never qualifies; any such conflict on a featured app relationship keeps the milestone incomplete until reconciled',
+      relationships: conflicted.map((r) => ({
+        relationship: r.relationship, app: r.app, sequences: r.unresolvedConflicts.sequences, qualifiesIfResolved: r.unresolvedConflicts.qualifiesIfResolved,
+      })),
+    },
   };
   return {
     config: {
@@ -1004,8 +1091,11 @@ export function formatLifecycleTable(lifecycle) {
       ` (${Object.entries(eco.byEligibility).map(([k, v]) => `${k}=${v}`).join(', ')})`,
     `  Scan collection: ${c.complete ? 'complete' : `INCOMPLETE (${c.incompleteReasons.join(', ')})`}` +
       ` ${c.coveredFrom ?? '?'} → ${c.coveredTo ?? '?'}, migrations [${c.migrationIds.join(', ')}], pages ${c.pages}`,
-    `  Lifecycle coverage: ${lc ? `${lc.complete ? 'complete' : 'INCOMPLETE'} to ${lc.toRecordTime}, ${lc.streams} streams` : 'none'}`,
-    `  Conflicts: ${m.conflicts.length}`,
+    `  Lifecycle coverage: ${lc
+      ? `${lc.complete ? 'complete' : `INCOMPLETE (${lc.incompleteReasons.join(', ')})`} to ${lc.coveredTo ?? '?'}` +
+        ` (ledger end ${lc.snapshotOffset ?? '?'} read at ${lc.snapshotReadAt ?? '?'}), ${lc.streams} streams`
+      : 'none'}`,
+    `  Conflicts: ${m.conflicts.length}, unresolved on featured app relationships: ${m.unresolvedConflicts.relationships.length}`,
     `  Excluded relationships: ${ex.total}` +
       ` (${Object.entries(ex.byReason).map(([k, v]) => `${k}=${v}`).join(', ')})`,
     `  Scan events by kind: ${kinds.length ? kinds.join(', ') : 'none'}`,
@@ -1281,7 +1371,7 @@ async function main() {
       eligibility: 'per leg: relationship excluded when payer or receiver is an excluded party, or payer == receiver',
       featuredApps: 'only relationships whose payer party is registered under an INTEGRATORS app with featuredApp: true count toward the targets',
       payments: `only ${Object.keys(EVENT_KINDS).filter(countsAsPayment).join(', ')} count as payments; funding, authorization and pending events are reported per kind`,
-      qualification: 'A: one active interval (lifecycle) covers the whole window; B: every due settlement in the window settled by due + grace and corroborated by a Scan SettleBatch',
+      qualification: 'A: one active interval (lifecycle, clamped to the scheduled start, scheduled end and funding deadline) covers the whole window; B: every due settlement in the window settled by due + grace and corroborated by a Scan SettleBatch; a relationship with an unresolved settlement conflict never qualifies',
       config: lifecycleReport.config,
     },
     networkTransactionsScanned: state.scanned,
@@ -1332,7 +1422,7 @@ async function main() {
   }
   if (milestone.conflicts.length) {
     console.error(`\nWARNING: ${milestone.conflicts.length} (streamId, sequence) claim(s) by more than one update id;` +
-      ` the first in record-time order was counted — see report.milestone.conflicts.`);
+      ` affected relationships do not qualify and keep the milestone incomplete until reconciled — see report.milestone.conflicts.`);
   }
   console.error(`\nReproduce with the same env — no privileged access required.`);
 }

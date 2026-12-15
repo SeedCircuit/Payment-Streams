@@ -107,7 +107,11 @@ contract id:
 | `POST /api/distributions/:id/change-amount` | `{ "amountPerPeriod": "4" }` replaces this recipient's stream with a new one for the remaining periods. |
 | `POST /api/batches/:batchId/state` | `{ "action": "pause" }` or `"resume"` for every recipient at once. |
 
-Stopping a recipient answers with `refund`:
+Stopping a recipient is one ledger transaction: the recipient's authorization
+is released and its stream closed together (with the payer's reservation too
+when nothing else is owed from it), so a failure leaves nothing half done.
+Retrying a stop is safe; if an authorization or reservation was left behind by
+an earlier failure, the retry releases it. Stopping answers with `refund`:
 
 - `now`: no other recipient holds funds, so the whole remaining reservation was
   released at once;
@@ -116,8 +120,10 @@ Stopping a recipient answers with `refund`:
   the next payment to anyone;
 - `none`: nothing of this recipient's was left.
 
-Changing an amount cancels the old stream and creates `<batchId>.rN-2` starting
-at the next unpaid period. The recipient must authorize again (the old invite
+Changing an amount releases the old authorization, closes the old stream and
+creates and funds `<batchId>.rN-2` in one ledger transaction, starting at the
+next unpaid period. While a payment for the batch is being made, the change
+answers `409 settlement_in_progress`; retry a minute later. The recipient must authorize again (the old invite
 link stops working) because its authorization names the amount. A lower amount
 always fits; a higher one must fit in the reservation not already promised to
 other recipients, or the proxy answers `409 insufficient_reserve`.
@@ -161,6 +167,36 @@ response) and only the rolled-over allocations are released. If an allocation
 is consumed while the cancel is running, the proxy reconciles and retries. The
 payment is therefore either made and counted, with the rest refunded, or not
 made at all.
+
+## Recovery and accounting
+
+Every change to a batch goes through the proxy one at a time per batch, and
+each change that releases funds is a single ledger transaction that also
+consumes the allocations a payment would need. A payment and a stop or change
+therefore cannot both succeed: whichever commits first wins, and the proxy
+records a committed payment before retrying the other.
+
+`POST /api/batches/:batchId/reconcile`, which the reference operator calls on
+every tick, also:
+
+- activates a recipient whose authorization was recorded but whose stream was
+  not activated (for example after a crash between the two);
+- pauses again a recipient that was paused when a payment to it was being
+  recorded;
+- releases every remaining allocation once no recipient is owed anything, even
+  when every stream is already closed;
+- reports `reserveShortfall` if the reservation on the ledger is below what the
+  live recipients are owed. The operator flags it in its heartbeat.
+
+A payment to a recipient whose stream is already closed is reported as
+`unrecordable` rather than skipped.
+
+`GET /api/batches/:batchId/accounting` (payer, operator readers or the service
+token) reports the batch's books: `funded`, `paid`, `reserved` (on the ledger),
+`owedToRecipients`, `awaitingRefund` (stopped recipients' shares returned with
+the next payment) and `refunded`. `consistent` is true when
+funded = paid + reserved + refunded with nothing negative and the reservation
+covers what recipients are owed.
 
 ## Recording a settlement
 
@@ -298,9 +334,17 @@ OPERATOR_PARTY=<operator party> LEDGER_URL=<json api> OUT=lifecycle.json \
   node scripts/distribution-lifecycle-export.mjs
 ```
 
-It exits non-zero and marks the file incomplete if the history could not be
-read to the ledger end.
-
+It first reads the ledger end and uses that offset as a fixed snapshot: every
+history page is requested up to it (`endInclusive`), and `coverage.snapshotOffset`
+and `coverage.snapshotReadAt` record the offset and when it was read. The export
+is complete only when paging reaches the snapshot normally, either a page ends
+at the snapshot offset or a bounded page comes back with fewer than `PAGE_SIZE`
+updates (an empty filtered result is fine). An HTTP error, an offset that does
+not advance, an offset past the snapshot or hitting `MAX_PAGES` (default 10000)
+marks the file incomplete with `coverage.stoppedReason` and
+`coverage.incompleteReasons`, and the script exits non-zero. A complete export
+covers ledger time up to `snapshotReadAt`, never the time the file was written;
+an incomplete one only up to the last record it read.
 
 `scripts/scan-usage-report.mjs` reads public Scan and counts each recipient
 relationship (`<streamId>/<legId>`) separately. For the adoption milestone it
@@ -312,7 +356,7 @@ Each relationship is checked twice:
 
 | Check | Passes when |
 | ----- | ----------- |
-| Active throughout the window | One active period (from activation or resume until a pause, cancel, completion or the funding running out) covers the whole window, with no tolerance at either end |
+| Active throughout the window | One active period (from activation or resume until a pause, cancel, completion or the funding running out) covers the whole window, with no tolerance at either end. The period never starts before the scheduled `startTime` and ends no later than the scheduled `endTime` and the settlement deadline of the funding in use; a stream without a known start, end or funding deadline does not pass |
 | Scheduled settlements succeeded | Every period that fell due in the window was settled for its sequence within `SETTLE_GRACE_SECONDS` (default one day), and each settlement is corroborated on Scan by the same update id with this leg |
 
 A relationship qualifies when both pass. Only relationships whose payer is
@@ -329,8 +373,12 @@ when its payer or receiver is in `EXCLUDE_PARTIES` or it pays itself.
 The report states whether its collection is complete: the Scan pages must cover
 the window (plus the grace period) across synchronizer migrations without
 hitting `MAX_PAGES`, and the lifecycle export must be complete to the same
-point. Evidence is filtered to the window and de-duplicated by update id; two
-different updates claiming the same period of a batch are listed as conflicts.
+point. A lifecycle file without a snapshot, or one that did not reach it, counts
+as incomplete. Evidence is filtered to the window and de-duplicated by update
+id; two different updates claiming the same period of a batch are listed as
+conflicts. A relationship with an unresolved conflict never qualifies, and any
+such conflict on a featured app relationship keeps the milestone `incomplete`
+until it is reconciled (`milestone.unresolvedConflicts`).
 `milestone.status` is `passed`, `not_met`, `incomplete` or `unverified`, and is
 never `passed` for an incomplete collection. Without a lifecycle file the
 Scan-only figures are reported separately and marked unverified.

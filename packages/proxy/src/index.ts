@@ -184,6 +184,8 @@ import {
   classifyAllocationConsumption,
   contractFate,
   listBatchAllocations,
+  allocationCancelCommand,
+  mergeDisclosures,
   listStreamAllocations,
   SettlementVerificationError,
   type StreamAllocation,
@@ -2301,7 +2303,9 @@ app.get('/api/distributions', async (req, res) => {
     }
     const fullAccess = OPERATOR_READERS.has(auth.party);
     res.json(
-      serializeForJson(records.map((record) => withBatchName(projectDistributionFor(record, auth.party, fullAccess)))),
+      serializeForJson(
+        records.map((record) => withBatchName(projectDistributionFor(record, auth.party, fullAccess), records)),
+      ),
     );
   } catch (err) {
     handleError(res, err, 'listDistributions');
@@ -2341,12 +2345,35 @@ function isPendingDistribution(record: DistributionRecordView): boolean {
     : false;
 }
 
-function withBatchName<T extends { streamId?: unknown }>(view: T): T & { name?: string } {
+function successorOf(streamId: string, siblings: ReadonlyArray<string>): string | undefined {
+  const match = /^(.+)\.(r\d+)(?:-(\d+))?$/.exec(streamId);
+  if (!match) return undefined;
+  const revision = Number(match[3] ?? 1);
+  return siblings
+    .map((candidate) => /^(.+)\.(r\d+)(?:-(\d+))?$/.exec(candidate))
+    .filter((found): found is RegExpExecArray => !!found && found[1] === match[1] && found[2] === match[2] && Number(found[3] ?? 1) > revision)
+    .sort((left, right) => Number(left[3] ?? 1) - Number(right[3] ?? 1))[0]?.[0];
+}
+
+function withBatchName<T extends { streamId?: unknown; status?: unknown }>(
+  view: T,
+  siblings: ReadonlyArray<{ streamId?: unknown; status?: unknown }> = [],
+): T & { name?: string } {
   if (typeof view.streamId !== 'string') return view;
   const batchId = batchIdOf(view.streamId);
   const name = distributionStore.name(batchId ?? view.streamId);
-  const replacedBy = distributionStore.replacedBy(view.streamId);
-  const replaces = distributionStore.replaces(view.streamId);
+  const ids = siblings.map((sibling) => sibling.streamId).filter((id): id is string => typeof id === 'string');
+  const derivedNext = batchId && view.status === 'DistributionCancelled' ? successorOf(view.streamId, ids) : undefined;
+  const derivedPrevious = batchId
+    ? siblings.find(
+        (sibling) =>
+          typeof sibling.streamId === 'string' &&
+          sibling.status === 'DistributionCancelled' &&
+          successorOf(sibling.streamId, ids) === view.streamId,
+      )?.streamId
+    : undefined;
+  const replacedBy = distributionStore.replacedBy(view.streamId) ?? derivedNext;
+  const replaces = distributionStore.replaces(view.streamId) ?? (typeof derivedPrevious === 'string' ? derivedPrevious : undefined);
   return {
     ...view,
     ...(batchId ? { batchId } : {}),
@@ -2557,6 +2584,89 @@ app.post('/api/distributions', async (req, res) => {
   }
 });
 
+const batchLocks = new Map<string, Promise<unknown>>();
+
+async function withBatchLock<T>(batchId: string, fn: () => Promise<T>): Promise<T> {
+  const previous = batchLocks.get(batchId) ?? Promise.resolve();
+  const run = previous.then(fn, fn);
+  const tail = run.catch(() => undefined);
+  batchLocks.set(batchId, tail);
+  try {
+    return await run;
+  } finally {
+    if (batchLocks.get(batchId) === tail) batchLocks.delete(batchId);
+  }
+}
+
+const SETTLEMENT_IN_FLIGHT_MS = 120_000;
+const settlementsInFlight = new Map<string, { headCid: string; at: number }>();
+
+function settlementInFlight(batchId: string, allocations: ReadonlyArray<StreamAllocation>): boolean {
+  const marker = settlementsInFlight.get(batchId);
+  if (!marker) return false;
+  if (Date.now() - marker.at > SETTLEMENT_IN_FLIGHT_MS || !allocations.some((allocation) => allocation.cid === marker.headCid)) {
+    settlementsInFlight.delete(batchId);
+    return false;
+  }
+  return true;
+}
+
+function createAndExerciseCommand(
+  templateId: string,
+  createArguments: Record<string, unknown>,
+  choice: string,
+  choiceArgument: Record<string, unknown>,
+): unknown {
+  return { CreateAndExerciseCommand: { templateId, createArguments, choice, choiceArgument } };
+}
+
+async function submitBatchTransaction(input: {
+  readonly tag: string;
+  readonly instrumentId: DistributionRecordView['instrumentId'];
+  readonly releases: ReadonlyArray<string>;
+  readonly commands: ReadonlyArray<unknown>;
+  readonly commandId?: string | undefined;
+}): Promise<{ updateId: string }> {
+  const operator = requireDistributionOperator();
+  const registry = distributionRegistryFor(input.instrumentId);
+  const cancels = await Promise.all(
+    input.releases.map((allocationCid) =>
+      allocationCancelCommand({
+        operator,
+        allocationCid,
+        registryApiUrl: registry.registryApiUrl,
+        registryToken: registry.registryToken,
+      }),
+    ),
+  );
+  const response = await submitViaJson(
+    input.tag,
+    [operator],
+    [...cancels.map((cancel) => cancel.command), ...input.commands],
+    {
+      ...(input.commandId ? { commandId: input.commandId } : {}),
+      disclosedContracts: mergeDisclosures(cancels.map((cancel) => cancel.disclosedContracts)),
+    },
+  );
+  const updateId = (response as { updateId?: string })?.updateId;
+  if (!updateId) throw new Error(`${input.tag} submitted but the ledger returned no updateId`);
+  return { updateId };
+}
+
+function memberHolding(
+  members: ReadonlyArray<DistributionRecordView>,
+  except?: string,
+): DistributionRecordView[] {
+  const batchFunded = members.some((candidate) => candidate.fundingCount > 0);
+  return members.filter(
+    (candidate) =>
+      candidate.streamId !== except &&
+      !isClosedMember(candidate) &&
+      (memberReserved(candidate).gt(0) ||
+        (candidate.status === 'AwaitingFunding' && candidate.fundingCount === 0 && (batchFunded || !except))),
+  );
+}
+
 async function batchMembers(batchId: string): Promise<DistributionRecordView[]> {
   const members = membersOf(await listDistributionsViaJson(requireDistributionOperator()), batchId);
   if (members.length === 0) throw new AuthError(404, 'batch_not_found', 'Batch stream not found');
@@ -2583,7 +2693,7 @@ function verificationError(err: unknown): unknown {
 async function recordBatchSettlement(
   batchId: string,
   updateId: string,
-): Promise<{ updateId?: string; recorded: string[]; skipped: string[] }> {
+): Promise<{ updateId?: string; recorded: string[]; skipped: string[]; unrecordable?: string[] }> {
   const operator = requireDistributionOperator();
   const update = await updateById(operator, updateId);
   const summary = summarizeGroupSettlement(update, batchId);
@@ -2597,6 +2707,7 @@ async function recordBatchSettlement(
       summary.legs.some((leg) => leg.streamId === member.streamId && leg.sequence === member.settlementCount + 1),
   );
   if (paused.length > 0) {
+    distributionStore.setHolds(paused.map((member) => member.streamId), true);
     await submitRecordChoicesViaJson(
       'distribution-batch-resume',
       operator,
@@ -2607,13 +2718,18 @@ async function recordBatchSettlement(
   const choices: RecordChoice[] = [];
   const recorded: string[] = [];
   const skipped: string[] = [];
+  const unrecordable: string[] = [];
   for (const leg of summary.legs) {
     const member = members.find((candidate) => candidate.streamId === leg.streamId);
     if (!member) {
       throw new AuthError(409, 'settlement_unverified', `leg_mismatch: ${leg.legId} is not a recipient of this batch`);
     }
-    if (member.settlementIds.includes(updateId) || isClosedMember(member)) {
+    if (member.settlementIds.includes(updateId)) {
       skipped.push(member.streamId);
+      continue;
+    }
+    if (isClosedMember(member)) {
+      unrecordable.push(member.streamId);
       continue;
     }
     let verified;
@@ -2663,49 +2779,64 @@ async function recordBatchSettlement(
         repause.map((member) => ({ contractId: member.contractId, choice: 'PauseDistribution', argument: {} })),
       );
     }
+    distributionStore.setHolds(paused.map((member) => member.streamId), false);
   }
-  return { ...(result ? { updateId: result.updateId } : {}), recorded, skipped };
+  const marker = settlementsInFlight.get(batchId);
+  if (marker && summary.payerAllocationCid === marker.headCid) settlementsInFlight.delete(batchId);
+  if (unrecordable.length > 0) {
+    logger.error({ batchId, updateId, unrecordable }, 'Batch settlement paid a recipient whose stream is already closed');
+  }
+  return {
+    ...(result ? { updateId: result.updateId } : {}),
+    recorded,
+    skipped,
+    ...(unrecordable.length > 0 ? { unrecordable } : {}),
+  };
 }
 
 async function releaseBatch(
   batchId: string,
   reason: string,
-): Promise<{ released: string[]; cancelled: string[]; reason: string }> {
+): Promise<{ released: string[]; cancelled: string[]; reason: string; updateId?: string }> {
   const operator = requireDistributionOperator();
-  const members = await batchMembers(batchId);
-  const registry = distributionRegistryFor(members[0]!.instrumentId);
-  const released: string[] = [];
-  for (const allocation of await listBatchAllocations(operator, batchId)) {
-    await cancelStreamAllocation({
-      operator,
-      allocationCid: allocation.cid,
-      registryApiUrl: registry.registryApiUrl,
-      registryToken: registry.registryToken,
-      commandId: `${batchId}-release-${allocation.cid.slice(-32)}`,
-    });
-    released.push(allocation.cid);
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (attempt > 0) await reconcilePayments(batchId);
+    const members = await batchMembers(batchId);
+    const allocations = await listBatchAllocations(operator, batchId);
+    const open = members.filter((member) => !isClosedMember(member));
+    if (allocations.length === 0 && open.length === 0) return { released: [], cancelled: [], reason };
+    try {
+      const result = await submitBatchTransaction({
+        tag: 'distribution-batch-release',
+        instrumentId: members[0]!.instrumentId,
+        releases: allocations.map((allocation) => allocation.cid),
+        commands: open.map((member) =>
+          exerciseCommand(DISTRIBUTION_STREAM_TID, member.contractId, 'CancelDistribution', {
+            releasedAllocationCid: member.currentAllocationCid ?? null,
+          }),
+        ),
+      });
+      const remaining = await listBatchAllocations(operator, batchId);
+      if (remaining.length > 0) {
+        throw new AuthError(
+          409,
+          'allocation_release_incomplete',
+          `${remaining.length} allocation(s) for this batch are still active; retry to release them`,
+        );
+      }
+      return {
+        released: allocations.map((allocation) => allocation.cid),
+        cancelled: open.map((member) => member.streamId),
+        reason,
+        updateId: result.updateId,
+      };
+    } catch (err) {
+      if (err instanceof AuthError) throw err;
+      lastError = err;
+    }
   }
-  const remaining = await listBatchAllocations(operator, batchId);
-  if (remaining.length > 0) {
-    throw new AuthError(
-      409,
-      'allocation_release_incomplete',
-      `${remaining.length} allocation(s) for this batch are still active, so it was not cancelled; retry to release them`,
-    );
-  }
-  const open = members.filter((member) => !isClosedMember(member));
-  if (open.length > 0) {
-    await submitRecordChoicesViaJson(
-      'distribution-batch-cancel',
-      operator,
-      open.map((member) => ({
-        contractId: member.contractId,
-        choice: 'CancelDistribution',
-        argument: { releasedAllocationCid: member.currentAllocationCid ?? null },
-      })),
-    );
-  }
-  return { released, cancelled: open.map((member) => member.streamId), reason };
+  throw lastError;
 }
 
 async function pendingSettlements(
@@ -2740,7 +2871,7 @@ async function pendingSettlements(
   return { settlements: [...settlements].sort((left, right) => left[1] - right[1]), withdrawn };
 }
 
-async function reconcileBatch(batchId: string): Promise<{ state: string } & Record<string, unknown>> {
+async function reconcilePayments(batchId: string): Promise<string[]> {
   const operator = requireDistributionOperator();
   const recorded: string[] = [];
   let members = await batchMembers(batchId);
@@ -2763,9 +2894,51 @@ async function reconcileBatch(batchId: string): Promise<{ state: string } & Reco
     }
     members = await batchMembers(batchId);
   }
-  const funded = members.filter((member) => member.fundingCount > 0 && !isClosedMember(member));
-  if (funded.length === 0) return { state: recorded.length > 0 ? 'recorded' : 'idle', recorded };
+  return recorded;
+}
+
+async function reconcileBatch(batchId: string): Promise<{ state: string } & Record<string, unknown>> {
+  const operator = requireDistributionOperator();
+  const recorded = await reconcilePayments(batchId);
+  let members = await batchMembers(batchId);
+  const activate = members.filter(
+    (member) =>
+      member.status === 'AwaitingRecipients' &&
+      member.fundingCount > 0 &&
+      configuredDistributionReceiverAccounts(member).every((account) =>
+        member.recipientAuthorizations.some(
+          (authorization) =>
+            authorization.receiver.owner === account.owner && (authorization.receiver.id ?? '') === (account.id ?? ''),
+        ),
+      ),
+  );
+  const held = members.filter(
+    (member) => member.status === 'DistributionActive' && distributionStore.held(member.streamId),
+  );
+  if (activate.length > 0 || held.length > 0) {
+    await submitRecordChoicesViaJson('distribution-batch-recover-state', operator, [
+      ...activate.map((member) => ({ contractId: member.contractId, choice: 'ActivateDistribution', argument: {} })),
+      ...held.map((member) => ({ contractId: member.contractId, choice: 'PauseDistribution', argument: {} })),
+    ]);
+    for (const member of activate) distributionStore.markActivated(member.streamId, new Date());
+    distributionStore.setHolds(held.map((member) => member.streamId), false);
+    members = await batchMembers(batchId);
+  }
+  const recovered = {
+    ...(activate.length > 0 ? { activated: activate.map((member) => member.streamId) } : {}),
+    ...(held.length > 0 ? { repaused: held.map((member) => member.streamId) } : {}),
+  };
   const allocations = await listBatchAllocations(operator, batchId);
+  if (memberHolding(members).length === 0) {
+    if (allocations.length === 0) {
+      return { state: recorded.length > 0 ? 'recorded' : 'idle', recorded, ...recovered };
+    }
+    const again = await pendingSettlements(batchId, members);
+    if (again.settlements.length > 0) return { state: 'retry', recorded, ...recovered };
+    return { state: 'released', recorded, ...recovered, ...(await releaseBatch(batchId, 'nothing_left_to_pay')) };
+  }
+  const funded = members.filter((member) => member.fundingCount > 0 && !isClosedMember(member));
+  if (funded.length === 0) return { state: recorded.length > 0 ? 'recorded' : 'idle', recorded, ...recovered };
   const head = payerHeadOf(allocations, members);
   const reserved = members.reduce((sum, member) => sum.plus(memberReserved(member)), new Decimal(0));
   const deadlines = funded
@@ -2774,16 +2947,16 @@ async function reconcileBatch(batchId: string): Promise<{ state: string } & Reco
   if (!head && reserved.gt(0)) {
     const again = await pendingSettlements(batchId, members);
     if (again.settlements.length === 0) {
-      return { state: 'released', recorded, ...(await releaseBatch(batchId, 'allocation_released')) };
+      return { state: 'released', recorded, ...recovered, ...(await releaseBatch(batchId, 'allocation_released')) };
     }
-    return { state: 'retry', recorded };
+    return { state: 'retry', recorded, ...recovered };
   }
   if (head && reserved.gt(0) && deadlines.length > 0 && Math.min(...deadlines) < Date.now()) {
-    return { state: 'released', recorded, ...(await releaseBatch(batchId, 'deadline_passed')) };
+    return { state: 'released', recorded, ...recovered, ...(await releaseBatch(batchId, 'deadline_passed')) };
   }
   const unfunded = members.filter((member) => member.status === 'AwaitingFunding' && member.fundingCount === 0);
   const fundedNow: string[] = [];
-  if (head && unfunded.length > 0) {
+  if (head && unfunded.length > 0 && !settlementInFlight(batchId, allocations)) {
     let available = new Decimal(head.reserved ?? 0).minus(reserved);
     const choices: RecordChoice[] = [];
     for (const member of unfunded) {
@@ -2807,10 +2980,43 @@ async function reconcileBatch(batchId: string): Promise<{ state: string } & Reco
     }
     if (choices.length > 0) await submitRecordChoicesViaJson('distribution-batch-refund-member', operator, choices);
   }
+  const owed = fundedNow.length > 0
+    ? (await batchMembers(batchId)).reduce((sum, member) => sum.plus(memberReserved(member)), new Decimal(0))
+    : reserved;
+  const shortfall = head?.reserved && owed.gt(head.reserved) ? owed.minus(head.reserved) : undefined;
+  if (shortfall) logger.error({ batchId, owed: owed.toFixed(), reserved: head!.reserved!.toString() }, 'Batch reserve is below what its recipients are owed');
   return {
     state: recorded.length > 0 ? 'recorded' : 'live',
     recorded,
+    ...recovered,
     ...(fundedNow.length > 0 ? { funded: fundedNow } : {}),
+    ...(shortfall ? { reserveShortfall: shortfall.toFixed(10) } : {}),
+  };
+}
+
+async function batchAccounting(batchId: string): Promise<Record<string, unknown>> {
+  const operator = requireDistributionOperator();
+  const members = await batchMembers(batchId);
+  const allocations = await listBatchAllocations(operator, batchId);
+  const payer = members[0]!.payerAccount.owner;
+  const original = members
+    .filter((member) => /^r\d+$/.test(member.legs[0]?.legId ?? ''))
+    .reduce((sum, member) => sum.plus(member.totalFunded), new Decimal(0));
+  const paid = members.reduce((sum, member) => sum.plus(member.totalGrossSettled), new Decimal(0));
+  const reserved = allocations
+    .filter((allocation) => allocation.authorizer === payer)
+    .reduce((sum, allocation) => sum.plus(allocation.reserved ?? 0), new Decimal(0));
+  const owed = members.reduce((sum, member) => sum.plus(memberReserved(member)), new Decimal(0));
+  const refunded = original.minus(paid).minus(reserved);
+  return {
+    batchId,
+    funded: original.toFixed(10),
+    paid: paid.toFixed(10),
+    reserved: reserved.toFixed(10),
+    owedToRecipients: owed.toFixed(10),
+    awaitingRefund: Decimal.max(reserved.minus(owed), 0).toFixed(10),
+    refunded: refunded.toFixed(10),
+    consistent: refunded.gte(0) && reserved.gte(owed),
   };
 }
 
@@ -2899,12 +3105,19 @@ app.post('/api/batches/:batchId/record-funding', async (req, res) => {
   try {
     await authorizeRequest(req, 'finalize', authConfig);
     const batchId = requireId(req.params['batchId'], 'batchId');
+    res.json(await withBatchLock(batchId, () => recordBatchFunding(batchId, req.body ?? {})));
+  } catch (err) {
+    handleError(res, err, 'recordBatchFunding');
+  }
+});
+
+async function recordBatchFunding(batchId: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+  {
     const operator = requireDistributionOperator();
     const members = await batchMembers(batchId);
     const unfunded = members.filter((member) => member.status === 'AwaitingFunding' && member.fundingCount === 0);
     if (unfunded.length === 0 || members.some((member) => member.fundingCount > 0)) {
-      res.json({ state: 'idle' });
-      return;
+      return { state: 'idle' };
     }
     const fundingId = batchFundingId(batchId, 1);
     const payer = members[0]!.payerAccount.owner;
@@ -2912,7 +3125,7 @@ app.post('/api/batches/:batchId/record-funding', async (req, res) => {
       (candidate) => candidate.authorizer === payer && candidate.settlementId === fundingId,
     );
     if (!allocation) throw new AuthError(409, 'funding_not_found', 'No payer funding for this batch is on the ledger');
-    const claimed = optionalId((req.body ?? {})['allocationCid'], 'allocationCid');
+    const claimed = optionalId(body['allocationCid'], 'allocationCid');
     if (claimed && claimed !== allocation.cid) {
       throw new AuthError(409, 'funding_mismatch', 'allocationCid is not this batch\'s funding on the ledger');
     }
@@ -2942,20 +3155,25 @@ app.post('/api/batches/:batchId/record-funding', async (req, res) => {
       })),
       `${batchId}-funding-${allocation.cid.slice(-40)}`,
     );
-    res.json({ ...result, allocationCid: allocation.cid, periods, members: unfunded.map((member) => member.streamId) });
-  } catch (err) {
-    handleError(res, err, 'recordBatchFunding');
+    return { ...result, allocationCid: allocation.cid, periods, members: unfunded.map((member) => member.streamId) };
   }
-});
+}
 
 app.post('/api/batches/:batchId/prepare-settlement', async (req, res) => {
   try {
     await authorizeRequest(req, 'finalize', authConfig);
     const batchId = requireId(req.params['batchId'], 'batchId');
+    res.json(await withBatchLock(batchId, () => prepareBatchSettlement(batchId, req.body ?? {})));
+  } catch (err) {
+    handleError(res, err, 'prepareBatchSettlement');
+  }
+});
+
+async function prepareBatchSettlement(batchId: string, body: Record<string, unknown>): Promise<unknown> {
+  {
     const operator = requireDistributionOperator();
     const members = await batchMembers(batchId);
     const first = members[0]!;
-    const body = (req.body ?? {}) as Record<string, unknown>;
     const settledAt = optionalDate(body['settledAt'], 'settledAt') ?? new Date();
     if (settledAt.getTime() > Date.now()) {
       throw new AuthError(400, 'invalid_input', 'Invalid settledAt: must not be in the future');
@@ -3003,32 +3221,29 @@ app.post('/api/batches/:batchId/prepare-settlement', async (req, res) => {
         ...(integrator ? { 'cantonstreams.dev/integrator': integrator } : {}),
       },
     });
-    res.json(
-      serializeForJson({
-        ...prepared,
-        batchId,
-        settledAt,
-        allocationCid: head.cid,
-        nextIterationFunding: next,
-        payments: payments.map((payment) => ({
-          streamId: payment.record.streamId,
-          legId: payment.record.legs[0]!.legId,
-          sequence: payment.sequence,
-          amount: payment.amount,
-        })),
-      }),
-    );
-  } catch (err) {
-    handleError(res, err, 'prepareBatchSettlement');
+    settlementsInFlight.set(batchId, { headCid: head.cid, at: Date.now() });
+    return serializeForJson({
+      ...prepared,
+      batchId,
+      settledAt,
+      allocationCid: head.cid,
+      nextIterationFunding: next,
+      payments: payments.map((payment) => ({
+        streamId: payment.record.streamId,
+        legId: payment.record.legs[0]!.legId,
+        sequence: payment.sequence,
+        amount: payment.amount,
+      })),
+    });
   }
-});
+}
 
 app.post('/api/batches/:batchId/record-settlement', async (req, res) => {
   try {
     await authorizeRequest(req, 'finalize', authConfig);
     const batchId = requireId(req.params['batchId'], 'batchId');
     const settlementId = requireId((req.body ?? {})['settlementId'], 'settlementId');
-    res.json(await recordBatchSettlement(batchId, settlementId));
+    res.json(await withBatchLock(batchId, () => recordBatchSettlement(batchId, settlementId)));
   } catch (err) {
     handleError(res, err, 'recordBatchSettlement');
   }
@@ -3037,9 +3252,25 @@ app.post('/api/batches/:batchId/record-settlement', async (req, res) => {
 app.post('/api/batches/:batchId/reconcile', async (req, res) => {
   try {
     await authorizeRequest(req, 'finalize', authConfig);
-    res.json(await reconcileBatch(requireId(req.params['batchId'], 'batchId')));
+    const batchId = requireId(req.params['batchId'], 'batchId');
+    res.json(await withBatchLock(batchId, () => reconcileBatch(batchId)));
   } catch (err) {
     handleError(res, err, 'reconcileBatch');
+  }
+});
+
+app.get('/api/batches/:batchId/accounting', async (req, res) => {
+  try {
+    const batchId = requireId(req.params['batchId'], 'batchId');
+    const service = isServiceTokenRequest(req, authConfig);
+    const auth = await authorizeRequest(req, service ? 'finalize' : 'query', authConfig);
+    const members = await batchMembers(batchId);
+    if (!service && !OPERATOR_READERS.has(auth.party)) {
+      enforceRole(auth.party, getRequiredRole('cancel'), members[0]!.payerAccount.owner);
+    }
+    res.json(await batchAccounting(batchId));
+  } catch (err) {
+    handleError(res, err, 'batchAccounting');
   }
 });
 
@@ -3054,12 +3285,14 @@ async function requireBatchPayer(req: express.Request, batchId: string): Promise
 app.post('/api/batches/:batchId/cancel', async (req, res) => {
   try {
     const batchId = requireId(req.params['batchId'], 'batchId');
-    const members = await requireBatchPayer(req, batchId);
-    if (members.every(isClosedMember)) {
-      throw new AuthError(409, 'distribution_closed', 'This batch stream is already closed');
-    }
-    await reconcileBatch(batchId);
-    res.json(await releaseBatch(batchId, isServiceTokenRequest(req, authConfig) ? 'operator_cancelled' : 'payer_cancelled'));
+    await requireBatchPayer(req, batchId);
+    const reason = isServiceTokenRequest(req, authConfig) ? 'operator_cancelled' : 'payer_cancelled';
+    res.json(
+      await withBatchLock(batchId, async () => {
+        await reconcilePayments(batchId);
+        return releaseBatch(batchId, reason);
+      }),
+    );
   } catch (err) {
     handleError(res, err, 'cancelBatch');
   }
@@ -3073,23 +3306,27 @@ app.post('/api/batches/:batchId/state', async (req, res) => {
     if (action !== 'pause' && action !== 'resume') {
       throw new AuthError(400, 'invalid_input', 'Invalid action: expected pause or resume');
     }
-    if (action === 'pause') await reconcileBatch(batchId);
-    const members = await batchMembers(batchId);
-    const targets = members.filter((member) =>
-      action === 'pause' ? member.status === 'DistributionActive' : member.status === 'DistributionPaused',
-    );
-    if (targets.length > 0) {
-      await submitRecordChoicesViaJson(
-        `distribution-batch-${action}`,
-        requireDistributionOperator(),
-        targets.map((member) => ({
-          contractId: member.contractId,
-          choice: action === 'pause' ? 'PauseDistribution' : 'ResumeDistribution',
-          argument: {},
-        })),
+    const updated = await withBatchLock(batchId, async () => {
+      if (action === 'pause') await reconcilePayments(batchId);
+      const members = await batchMembers(batchId);
+      const targets = members.filter((member) =>
+        action === 'pause' ? member.status === 'DistributionActive' : member.status === 'DistributionPaused',
       );
-    }
-    res.json({ updated: targets.map((member) => member.streamId) });
+      if (targets.length > 0) {
+        await submitRecordChoicesViaJson(
+          `distribution-batch-${action}`,
+          requireDistributionOperator(),
+          targets.map((member) => ({
+            contractId: member.contractId,
+            choice: action === 'pause' ? 'PauseDistribution' : 'ResumeDistribution',
+            argument: {},
+          })),
+        );
+      }
+      if (action === 'resume') distributionStore.setHolds(targets.map((member) => member.streamId), false);
+      return targets.map((member) => member.streamId);
+    });
+    res.json({ updated });
   } catch (err) {
     handleError(res, err, 'changeBatchState');
   }
@@ -3098,50 +3335,63 @@ app.post('/api/batches/:batchId/state', async (req, res) => {
 async function stopMember(record: DistributionRecordView): Promise<Record<string, unknown>> {
   const batchId = batchIdOf(record.streamId)!;
   const operator = requireDistributionOperator();
-  await reconcileBatch(batchId);
-  const members = await batchMembers(batchId);
-  const member = members.find((candidate) => candidate.streamId === record.streamId);
-  if (!member || isClosedMember(member)) {
-    throw new AuthError(409, 'distribution_closed', 'Payments to this recipient have already stopped');
-  }
-  const registry = distributionRegistryFor(member.instrumentId);
-  const payer = member.payerAccount.owner;
-  const allocations = await listBatchAllocations(operator, batchId);
-  await changeDistributionStateViaJson(operator, member.contractId, 'cancel', member.currentAllocationCid);
-  for (const allocation of allocations.filter(
-    (candidate) => candidate.memberStreamId === member.streamId && candidate.authorizer !== payer,
-  )) {
-    await cancelStreamAllocation({
-      operator,
-      allocationCid: allocation.cid,
-      registryApiUrl: registry.registryApiUrl,
-      registryToken: registry.registryToken,
-      commandId: `${member.streamId}-stop-${allocation.cid.slice(-32)}`,
-    });
-  }
-  const reserved = memberReserved(member);
-  const batchFunded = members.some((candidate) => candidate.fundingCount > 0);
-  const others = members.filter(
-    (candidate) =>
-      candidate.streamId !== member.streamId &&
-      !isClosedMember(candidate) &&
-      (memberReserved(candidate).gt(0) ||
-        (batchFunded && candidate.status === 'AwaitingFunding' && candidate.fundingCount === 0)),
-  );
-  let refund: 'now' | 'next_payment' | 'none' = reserved.gt(0) ? 'next_payment' : 'none';
-  if (reserved.gt(0) && others.length === 0) {
-    for (const allocation of allocations.filter((candidate) => candidate.authorizer === payer)) {
-      await cancelStreamAllocation({
-        operator,
-        allocationCid: allocation.cid,
-        registryApiUrl: registry.registryApiUrl,
-        registryToken: registry.registryToken,
-        commandId: `${batchId}-release-${allocation.cid.slice(-32)}`,
-      });
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await reconcilePayments(batchId);
+    const members = await batchMembers(batchId);
+    const member = members.find((candidate) => candidate.streamId === record.streamId);
+    if (!member) throw new AuthError(404, 'distribution_not_found', 'Distribution not found');
+    const payer = member.payerAccount.owner;
+    const allocations = await listBatchAllocations(operator, batchId);
+    const own = allocations.filter(
+      (allocation) => allocation.memberStreamId === member.streamId && allocation.authorizer !== payer,
+    );
+    const heads = allocations.filter((allocation) => allocation.authorizer === payer);
+    const closed = isClosedMember(member);
+    const reserved = memberReserved(member);
+    const releaseHeads = heads.length > 0 && memberHolding(members, member.streamId).length === 0;
+    if (closed && own.length === 0 && !releaseHeads) {
+      if (member.status === 'DistributionCancelled') {
+        return { streamId: member.streamId, state: 'stopped', refund: 'none', refundAmount: '0.0000000000', alreadyStopped: true };
+      }
+      throw new AuthError(409, 'distribution_closed', 'Payments to this recipient have already ended');
     }
-    refund = 'now';
+    if (!closed && member.status === 'AwaitingFunding' && member.fundingCount > 0 && reserved.lte(0)) {
+      throw new AuthError(409, 'distribution_closed', 'Payments to this recipient have already ended');
+    }
+    try {
+      const result = await submitBatchTransaction({
+        tag: 'distribution-member-stop',
+        instrumentId: member.instrumentId,
+        releases: [...own, ...(releaseHeads ? heads : [])].map((allocation) => allocation.cid),
+        commands: closed
+          ? []
+          : [
+              exerciseCommand(DISTRIBUTION_STREAM_TID, member.contractId, 'CancelDistribution', {
+                releasedAllocationCid: null,
+              }),
+            ],
+      });
+      const live = new Set((await listBatchAllocations(operator, batchId)).map((allocation) => allocation.cid));
+      if ([...own, ...(releaseHeads ? heads : [])].some((allocation) => live.has(allocation.cid))) {
+        throw new AuthError(409, 'allocation_release_incomplete', 'An allocation for this recipient is still active; retry');
+      }
+      const refundAmount = releaseHeads
+        ? heads.reduce((sum, allocation) => sum.plus(allocation.reserved ?? 0), new Decimal(0))
+        : reserved;
+      return {
+        streamId: member.streamId,
+        state: 'stopped',
+        refund: releaseHeads ? 'now' : reserved.gt(0) ? 'next_payment' : 'none',
+        refundAmount: refundAmount.toFixed(10),
+        updateId: result.updateId,
+      };
+    } catch (err) {
+      if (err instanceof AuthError) throw err;
+      lastError = err;
+    }
   }
-  return { streamId: member.streamId, state: 'stopped', refund, refundAmount: reserved.toFixed(10) };
+  throw lastError;
 }
 
 async function requireMemberPayer(req: express.Request): Promise<DistributionRecordView> {
@@ -3155,21 +3405,27 @@ async function requireMemberPayer(req: express.Request): Promise<DistributionRec
 for (const action of ['pause', 'resume'] as const) {
   app.post(`/api/distributions/:contractId/${action}`, async (req, res) => {
     try {
-      let record = await requireMemberPayer(req);
+      const initial = await requireMemberPayer(req);
       const required = action === 'pause' ? 'DistributionActive' : 'DistributionPaused';
-      const batchId = batchIdOf(record.streamId);
-      if (action === 'pause' && batchId && isBatchMember(record)) {
-        await reconcileBatch(batchId);
-        record = (await batchMembers(batchId)).find((member) => member.streamId === record.streamId) ?? record;
-      }
-      if (record.status !== required) {
-        throw new AuthError(
-          409,
-          action === 'pause' ? 'distribution_not_active' : 'distribution_not_paused',
-          action === 'pause' ? 'Only active payments can be paused' : 'Only paused payments can be resumed',
-        );
-      }
-      res.json(await changeDistributionStateViaJson(requireDistributionOperator(), record.contractId, action));
+      const batchId = isBatchMember(initial) ? batchIdOf(initial.streamId) : undefined;
+      const run = async () => {
+        let record = initial;
+        if (batchId) {
+          if (action === 'pause') await reconcilePayments(batchId);
+          record = (await batchMembers(batchId)).find((member) => member.streamId === initial.streamId) ?? initial;
+        }
+        if (record.status !== required) {
+          throw new AuthError(
+            409,
+            action === 'pause' ? 'distribution_not_active' : 'distribution_not_paused',
+            action === 'pause' ? 'Only active payments can be paused' : 'Only paused payments can be resumed',
+          );
+        }
+        const result = await changeDistributionStateViaJson(requireDistributionOperator(), record.contractId, action);
+        if (action === 'resume') distributionStore.setHolds([record.streamId], false);
+        return result;
+      };
+      res.json(batchId ? await withBatchLock(batchId, run) : await run());
     } catch (err) {
       handleError(res, err, `${action}Distribution`);
     }
@@ -3188,10 +3444,19 @@ app.post('/api/distributions/:contractId/change-amount', async (req, res) => {
     if (amount.lte(0) || amount.decimalPlaces() > (asset?.decimals ?? 10)) {
       throw new AuthError(400, 'invalid_input', `amountPerPeriod must be positive with at most ${asset?.decimals ?? 10} decimal places`);
     }
-    await reconcileBatch(batchId);
-    const operator = requireDistributionOperator();
+    res.json(await withBatchLock(batchId, () => changeMemberAmount(batchId, initial.streamId, amount)));
+  } catch (err) {
+    handleError(res, err, 'changeDistributionAmount');
+  }
+});
+
+async function changeMemberAmount(batchId: string, streamId: string, amount: Decimal): Promise<Record<string, unknown>> {
+  const operator = requireDistributionOperator();
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await reconcilePayments(batchId);
     const members = await batchMembers(batchId);
-    const member = members.find((candidate) => candidate.streamId === initial.streamId);
+    const member = members.find((candidate) => candidate.streamId === streamId);
     if (!member || isClosedMember(member)) {
       throw new AuthError(409, 'distribution_closed', 'Payments to this recipient have already stopped');
     }
@@ -3213,6 +3478,9 @@ app.post('/api/distributions/:contractId/change-amount', async (req, res) => {
     if (funded) {
       if (!head || !head.settlementId || !member.currentSettlementDeadline) {
         throw new AuthError(409, 'needs_reconcile', 'The batch funding is not active; try again shortly');
+      }
+      if (settlementInFlight(batchId, allocations)) {
+        throw new AuthError(409, 'settlement_in_progress', 'A payment for this batch is being made; try again in a minute');
       }
       const others = members
         .filter((candidate) => candidate.streamId !== member.streamId)
@@ -3242,59 +3510,49 @@ app.post('/api/distributions/:contractId/change-amount', async (req, res) => {
       fundingMode: 'EscrowFunding',
       observers: [],
     });
-    await submitViaJson(
-      'distribution-change-amount',
-      [operator],
-      [
-        exerciseCommand(DISTRIBUTION_STREAM_TID, member.contractId, 'CancelDistribution', {
-          releasedAllocationCid: null,
-        }),
-        createCommand(DISTRIBUTION_STREAM_TID, createArguments),
-      ],
-      { commandId: `${member.streamId}-change-${legId}` },
-    );
-    distributionStore.setReplacement(member.streamId, newStreamId);
-    const registry = distributionRegistryFor(member.instrumentId);
-    for (const allocation of allocations.filter(
+    const own = allocations.filter(
       (candidate) => candidate.memberStreamId === member.streamId && candidate.authorizer !== member.payerAccount.owner,
-    )) {
-      await cancelStreamAllocation({
-        operator,
-        allocationCid: allocation.cid,
-        registryApiUrl: registry.registryApiUrl,
-        registryToken: registry.registryToken,
-        commandId: `${member.streamId}-replaced-${allocation.cid.slice(-32)}`,
+    );
+    try {
+      await submitBatchTransaction({
+        tag: 'distribution-change-amount',
+        instrumentId: member.instrumentId,
+        releases: own.map((allocation) => allocation.cid),
+        commands: [
+          exerciseCommand(DISTRIBUTION_STREAM_TID, member.contractId, 'CancelDistribution', { releasedAllocationCid: null }),
+          funded
+            ? createAndExerciseCommand(
+                DISTRIBUTION_STREAM_TID,
+                createArguments,
+                'RecordDistributionFunding',
+                fundingArgument({
+                  amount: need,
+                  fundingId: head!.settlementId!,
+                  allocationCid: head!.cid,
+                  settlementDeadline: new Date(member.currentSettlementDeadline!),
+                  expectedSequence: 1,
+                }),
+              )
+            : createCommand(DISTRIBUTION_STREAM_TID, createArguments),
+        ],
+        commandId: `${member.streamId}-change-${legId}`,
       });
+    } catch (err) {
+      if (err instanceof AuthError) throw err;
+      lastError = err;
+      continue;
     }
-    if (funded && head) {
-      const created = (await batchMembers(batchId)).find((candidate) => candidate.streamId === newStreamId);
-      if (created) {
-        await submitRecordChoicesViaJson('distribution-change-amount-funding', operator, [
-          {
-            contractId: created.contractId,
-            choice: 'RecordDistributionFunding',
-            argument: fundingArgument({
-              amount: need,
-              fundingId: head.settlementId!,
-              allocationCid: head.cid,
-              settlementDeadline: new Date(member.currentSettlementDeadline!),
-              expectedSequence: 1,
-            }),
-          },
-        ]);
-      }
-    }
-    res.json({
+    distributionStore.setReplacement(member.streamId, newStreamId);
+    return {
       oldStreamId: member.streamId,
       newStreamId,
       amountPerPeriod: amount.toFixed(),
       periods: remainingPeriods,
       startTime: startTime.toISOString(),
-    });
-  } catch (err) {
-    handleError(res, err, 'changeDistributionAmount');
+    };
   }
-});
+  throw lastError;
+}
 
 app.post('/api/distributions/:contractId/prepare-funding', async (req, res) => {
   try {
@@ -3599,6 +3857,12 @@ app.post('/api/distributions/:contractId/record-recipient-authorization', async 
       allocationCid: requireId(body['allocationCid'], 'allocationCid'),
       expectedCount: record.recipientAuthorizations.length + 1,
     });
+    const memberBatch = isBatchMember(record) ? batchIdOf(record.streamId) : undefined;
+    if (memberBatch) {
+      const recovered = await withBatchLock(memberBatch, () => reconcileBatch(memberBatch));
+      res.json({ ...result, activated: ((recovered['activated'] as string[] | undefined) ?? []).includes(record.streamId) });
+      return;
+    }
     res.json(result);
   } catch (err) {
     handleError(res, err, 'recordDistributionRecipientAuthorization');
@@ -3865,12 +4129,13 @@ app.post('/api/distributions/:contractId/cancel', async (req, res) => {
     const auth = await authorizeRequest(req, service ? 'finalize' : 'cancel', authConfig);
     const record = await getDistributionOrThrow(requireId(req.params['contractId'], 'contractId'));
     if (!service) enforceRole(auth.party, getRequiredRole('cancel'), record.payerAccount.owner);
+    const memberBatch = isBatchMember(record) ? batchIdOf(record.streamId) : undefined;
+    if (memberBatch) {
+      res.json(await withBatchLock(memberBatch, () => stopMember(record)));
+      return;
+    }
     if (CLOSED_DISTRIBUTION_STATUSES.has(record.status)) {
       throw new AuthError(409, 'distribution_closed', 'This batch stream is already closed');
-    }
-    if (isBatchMember(record)) {
-      res.json(await stopMember(record));
-      return;
     }
     res.json(await cancelDistribution(record, service ? 'operator_cancelled' : 'payer_cancelled'));
   } catch (err) {
@@ -3970,7 +4235,7 @@ app.post('/api/distributions/:contractId/reconcile', async (req, res) => {
     const record = await getDistributionOrThrow(requireId(req.params['contractId'], 'contractId'));
     const memberBatch = isBatchMember(record) ? batchIdOf(record.streamId) : undefined;
     if (memberBatch) {
-      res.json(await reconcileBatch(memberBatch));
+      res.json(await withBatchLock(memberBatch, () => reconcileBatch(memberBatch)));
       return;
     }
     try {

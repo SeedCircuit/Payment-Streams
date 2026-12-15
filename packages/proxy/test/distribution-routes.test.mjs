@@ -28,6 +28,7 @@ const ledger = {
   updates: new Map(),
   onCancel: null,
   onRecordChoice: null,
+  failNext: null,
   log: [],
   counter: 0,
 };
@@ -92,75 +93,115 @@ function json(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-function handleSubmit(body) {
-  const updateId = `update-${++ledger.counter}`;
-  for (const [index, command] of (body.commands ?? []).entries()) {
-    if (command.CreateCommand) {
-      const cid = index === 0 ? `record-${ledger.counter}` : `record-${ledger.counter}-${index}`;
-      ledger.records.set(cid, { ...command.CreateCommand.createArguments });
-      ledger.log.push({ kind: 'create', cid, args: command.CreateCommand.createArguments });
-      continue;
-    }
-    const exercise = command.ExerciseCommand;
-    ledger.log.push({ kind: 'exercise', choice: exercise.choice, contractId: exercise.contractId, args: exercise.choiceArgument, commandId: body.commandId });
-    if (exercise.choice === 'CancelDistribution' && ledger.onRecordChoice?.(exercise.contractId)) {
+function applyExercise(exercise, commandId) {
+  ledger.log.push({ kind: 'exercise', choice: exercise.choice, contractId: exercise.contractId, args: exercise.choiceArgument, commandId });
+  if (exercise.choice === 'Allocation_Cancel') {
+    if (!ledger.allocations.has(exercise.contractId)) {
       ledger.log.pop();
+      return { code: 'CONTRACT_NOT_FOUND', cause: 'allocation not active' };
+    }
+    if (!ledger.stuck.has(exercise.contractId)) ledger.allocations.delete(exercise.contractId);
+    return undefined;
+  }
+  if (exercise.templateId === STREAM_TID || exercise.choice.includes('Distribution')) {
+    if (!ledger.records.has(exercise.contractId)) {
+      ledger.log.pop();
+      return { code: 'CONTRACT_NOT_FOUND', cause: 'record not active' };
+    }
+  }
+  if (exercise.choice === 'RecordDistributionSettlement') {
+    const previous = ledger.records.get(exercise.contractId);
+    ledger.records.delete(exercise.contractId);
+    const settled = Number(previous.totalGrossSettled ?? 0) + Number(exercise.choiceArgument.grossAmount ?? 0);
+    ledger.records.set(`${exercise.contractId}-s${ledger.counter}`, {
+      ...previous,
+      settlementCount: String(Number(previous.settlementCount) + 1),
+      totalGrossSettled: settled.toFixed(10),
+      settlementIds: [exercise.choiceArgument.settlementId, ...(previous.settlementIds ?? [])],
+      currentAllocationCid: exercise.choiceArgument.newAllocationCid ?? null,
+      recipientAuthorizations: exercise.choiceArgument.newRecipientAuthorizations ?? [],
+    });
+  }
+  const evolve = (patch) => {
+    const previous = ledger.records.get(exercise.contractId);
+    ledger.records.delete(exercise.contractId);
+    ledger.records.set(`${exercise.contractId}-v${ledger.counter}`, { ...previous, ...patch(previous) });
+  };
+  if (exercise.choice === 'RecordDistributionFunding') {
+    evolve((previous) => ({
+      status: 'AwaitingRecipients',
+      fundingCount: String(Number(previous.fundingCount) + 1),
+      totalFunded: (Number(previous.totalFunded) + Number(exercise.choiceArgument.amount)).toFixed(10),
+      lastFundingId: exercise.choiceArgument.fundingId,
+      fundingIds: [exercise.choiceArgument.fundingId, ...(previous.fundingIds ?? [])],
+      currentAllocationCid: exercise.choiceArgument.allocationCid,
+      currentSettlementDeadline: exercise.choiceArgument.settlementDeadline,
+    }));
+  }
+  if (exercise.choice === 'RecordDistributionRecipientAuthorization') {
+    evolve((previous) => ({
+      recipientAuthorizations: [
+        ...previous.recipientAuthorizations,
+        {
+          receiver: exercise.choiceArgument.receiver,
+          authorizationId: exercise.choiceArgument.authorizationId,
+          allocationCid: exercise.choiceArgument.allocationCid,
+        },
+      ],
+    }));
+  }
+  if (exercise.choice === 'ActivateDistribution' || exercise.choice === 'ResumeDistribution') {
+    evolve(() => ({ status: 'DistributionActive' }));
+  }
+  if (exercise.choice === 'PauseDistribution') evolve(() => ({ status: 'DistributionPaused' }));
+  if (exercise.choice === 'CancelDistribution') {
+    ledger.records.get(exercise.contractId).status = 'DistributionCancelled';
+  }
+  return undefined;
+}
+
+function handleSubmit(body) {
+  if (ledger.failNext?.(body)) {
+    ledger.failNext = null;
+    return { error: { code: 'INJECTED_FAILURE', cause: 'injected for a test' } };
+  }
+  for (const command of body.commands ?? []) {
+    const exercise = command.ExerciseCommand;
+    if (!exercise) continue;
+    if (exercise.choice === 'CancelDistribution' && ledger.onRecordChoice?.(exercise.contractId)) {
       return { error: { code: 'LOCAL_VERDICT_INACTIVE_CONTRACTS', cause: 'archived by a concurrent cancel' } };
     }
     if (exercise.choice === 'Allocation_Cancel' && ledger.onCancel?.(exercise.contractId)) {
-      ledger.log.pop();
       return { error: { code: 'CONTRACT_NOT_FOUND', cause: 'consumed by a concurrent settlement' } };
     }
-    if (exercise.choice === 'Allocation_Cancel' && !ledger.stuck.has(exercise.contractId)) {
-      ledger.allocations.delete(exercise.contractId);
+  }
+  const updateId = `update-${++ledger.counter}`;
+  const snapshot = {
+    records: new Map([...ledger.records].map(([cid, record]) => [cid, structuredClone(record)])),
+    allocations: new Map(ledger.allocations),
+    log: ledger.log.length,
+  };
+  for (const [index, command] of (body.commands ?? []).entries()) {
+    let error;
+    if (command.CreateCommand || command.CreateAndExerciseCommand) {
+      const create = command.CreateCommand ?? command.CreateAndExerciseCommand;
+      const cid = index === 0 ? `record-${ledger.counter}` : `record-${ledger.counter}-${index}`;
+      ledger.records.set(cid, { ...create.createArguments });
+      ledger.log.push({ kind: 'create', cid, args: create.createArguments, commandId: body.commandId });
+      if (command.CreateAndExerciseCommand) {
+        error = applyExercise(
+          { templateId: create.templateId, contractId: cid, choice: create.choice, choiceArgument: create.choiceArgument },
+          body.commandId,
+        );
+      }
+    } else {
+      error = applyExercise(command.ExerciseCommand, body.commandId);
     }
-    if (exercise.choice === 'RecordDistributionSettlement') {
-      const previous = ledger.records.get(exercise.contractId);
-      ledger.records.delete(exercise.contractId);
-      const settled = Number(previous.totalGrossSettled ?? 0) + Number(exercise.choiceArgument.grossAmount ?? 0);
-      ledger.records.set(`${exercise.contractId}-s${ledger.counter}`, {
-        ...previous,
-        settlementCount: String(Number(previous.settlementCount) + 1),
-        totalGrossSettled: settled.toFixed(10),
-        settlementIds: [exercise.choiceArgument.settlementId, ...(previous.settlementIds ?? [])],
-        currentAllocationCid: exercise.choiceArgument.newAllocationCid ?? null,
-        recipientAuthorizations: exercise.choiceArgument.newRecipientAuthorizations ?? [],
-      });
-    }
-    const evolve = (patch) => {
-      const previous = ledger.records.get(exercise.contractId);
-      ledger.records.delete(exercise.contractId);
-      ledger.records.set(`${exercise.contractId}-v${ledger.counter}`, { ...previous, ...patch(previous) });
-    };
-    if (exercise.choice === 'RecordDistributionFunding') {
-      evolve((previous) => ({
-        status: 'AwaitingRecipients',
-        fundingCount: String(Number(previous.fundingCount) + 1),
-        totalFunded: (Number(previous.totalFunded) + Number(exercise.choiceArgument.amount)).toFixed(10),
-        lastFundingId: exercise.choiceArgument.fundingId,
-        fundingIds: [exercise.choiceArgument.fundingId, ...(previous.fundingIds ?? [])],
-        currentAllocationCid: exercise.choiceArgument.allocationCid,
-        currentSettlementDeadline: exercise.choiceArgument.settlementDeadline,
-      }));
-    }
-    if (exercise.choice === 'RecordDistributionRecipientAuthorization') {
-      evolve((previous) => ({
-        recipientAuthorizations: [
-          ...previous.recipientAuthorizations,
-          {
-            receiver: exercise.choiceArgument.receiver,
-            authorizationId: exercise.choiceArgument.authorizationId,
-            allocationCid: exercise.choiceArgument.allocationCid,
-          },
-        ],
-      }));
-    }
-    if (exercise.choice === 'ActivateDistribution' || exercise.choice === 'ResumeDistribution') {
-      evolve(() => ({ status: 'DistributionActive' }));
-    }
-    if (exercise.choice === 'PauseDistribution') evolve(() => ({ status: 'DistributionPaused' }));
-    if (exercise.choice === 'CancelDistribution') {
-      ledger.records.get(exercise.contractId).status = 'DistributionCancelled';
+    if (error) {
+      ledger.records = snapshot.records;
+      ledger.allocations = snapshot.allocations;
+      ledger.log.length = snapshot.log;
+      return { error };
     }
   }
   return { updateId };
@@ -1122,4 +1163,181 @@ test('cancelling a batch releases every allocation and closes every recipient', 
   assert.deepEqual(res.body.cancelled.sort(), ['b-cancel.r1', 'b-cancel.r2']);
   assert.equal(memberOf('b-cancel.r1')[1].status, 'DistributionCancelled');
   assert.equal(memberOf('b-cancel.r2')[1].status, 'DistributionCancelled');
+});
+
+test('an authorization recorded before a crash is activated by the next reconcile', async () => {
+  seedMember('ba-1', 'b-act', 'r1', ALICE, '5', { status: 'AwaitingRecipients', authorized: true });
+  seedMember('ba-2', 'b-act', 'r2', BOB, '7', { status: 'AwaitingRecipients', authorized: false });
+  seedBatchAllocation('b-act-head', 'b-act', PAYER, { reserved: '24' });
+  const res = await call('POST', '/api/batches/b-act/reconcile', { service: true, body: {} });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body.activated, ['b-act.r1']);
+  assert.equal(memberOf('b-act.r1')[1].status, 'DistributionActive');
+  assert.equal(memberOf('b-act.r2')[1].status, 'AwaitingRecipients');
+  seedBatchAllocation('ba-2-alloc', 'b-act', BOB, { memberStreamId: 'b-act.r2' });
+  const [bobCid] = memberOf('b-act.r2');
+  const recorded = await call('POST', `/api/distributions/${bobCid}/record-recipient-authorization`, {
+    service: true,
+    body: { receiverAccount: { owner: BOB, id: '' }, authorizationId: 'b-act.r2:receiver', allocationCid: 'ba-2-alloc' },
+  });
+  assert.equal(recorded.status, 200, JSON.stringify(recorded.body));
+  assert.equal(recorded.body.activated, true);
+  assert.equal(memberOf('b-act.r2')[1].status, 'DistributionActive');
+});
+
+test('stopping a recipient releases its authorization and closes it in one transaction', async () => {
+  seedMember('bt-1', 'b-atom', 'r1', ALICE, '5');
+  seedMember('bt-2', 'b-atom', 'r2', BOB, '7');
+  seedBatchAllocation('b-atom-head', 'b-atom', PAYER, { reserved: '24' });
+  const [aliceCid] = memberOf('b-atom.r1');
+  let attempts = 0;
+  ledger.failNext = (body) => body.commands.some((command) => command.ExerciseCommand?.choice === 'CancelDistribution') && ++attempts === 1;
+  const mark = ledger.log.length;
+  const res = await call('POST', `/api/distributions/${aliceCid}/cancel`, { party: PAYER, body: {} });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.equal(res.body.refund, 'next_payment');
+  const steps = exercisesSince(mark);
+  assert.deepEqual(steps.map((entry) => entry.choice), ['Allocation_Cancel', 'CancelDistribution']);
+  assert.equal(new Set(steps.map((entry) => entry.commandId)).size, 1);
+  assert.equal(ledger.allocations.has('bt-1-alloc'), false);
+  assert.equal(memberOf('b-atom.r1')[1].status, 'DistributionCancelled');
+  const again = await call('POST', `/api/distributions/${memberOf('b-atom.r1')[0]}/cancel`, { party: PAYER, body: {} });
+  assert.equal(again.status, 200, JSON.stringify(again.body));
+  assert.equal(again.body.alreadyStopped, true);
+});
+
+test('a stopped recipient whose authorization outlived the record is released on retry', async () => {
+  seedMember('bo-1', 'b-orph', 'r1', ALICE, '5', { status: 'DistributionCancelled', authorized: false });
+  seedMember('bo-2', 'b-orph', 'r2', BOB, '7');
+  seedBatchAllocation('b-orph-head', 'b-orph', PAYER, { reserved: '14' });
+  seedBatchAllocation('bo-1-left', 'b-orph', ALICE, { memberStreamId: 'b-orph.r1' });
+  const res = await call('POST', `/api/distributions/${memberOf('b-orph.r1')[0]}/cancel`, { party: PAYER, body: {} });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.notEqual(res.body.alreadyStopped, true);
+  assert.equal(ledger.allocations.has('bo-1-left'), false);
+  assert.ok(ledger.allocations.has('b-orph-head'));
+});
+
+test('funds left after every recipient closed are released by reconcile', async () => {
+  seedMember('bl-1', 'b-left', 'r1', ALICE, '5', { status: 'DistributionCancelled', authorized: false });
+  seedMember('bl-2', 'b-left', 'r2', BOB, '7', { status: 'DistributionCancelled', authorized: false });
+  seedBatchAllocation('b-left-head', 'b-left', PAYER, { reserved: '7' });
+  const res = await call('POST', '/api/batches/b-left/reconcile', { service: true, body: {} });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.equal(res.body.state, 'released');
+  assert.equal(res.body.reason, 'nothing_left_to_pay');
+  assert.equal(ledger.allocations.has('b-left-head'), false);
+  const retry = await call('POST', '/api/batches/b-left/cancel', { party: PAYER, body: {} });
+  assert.equal(retry.status, 200, JSON.stringify(retry.body));
+  assert.deepEqual(retry.body.released, []);
+});
+
+test('a payment committing while a recipient is stopped is recorded first and the books balance', async () => {
+  seedMember('bk-1', 'b-race', 'r1', ALICE, '5');
+  seedMember('bk-2', 'b-race', 'r2', BOB, '7');
+  seedBatchAllocation('b-race-head', 'b-race', PAYER, { reserved: '24' });
+  let fired = false;
+  ledger.onCancel = (cid) => {
+    if (fired || cid !== 'bk-1-alloc') return false;
+    fired = true;
+    ledger.allocations.delete('b-race-head');
+    ledger.allocations.delete('bk-1-alloc');
+    seedBatchAllocation('b-race-head-next', 'b-race', PAYER, { reserved: '19' });
+    seedBatchAllocation('bk-1-alloc-next', 'b-race', ALICE, { memberStreamId: 'b-race.r1' });
+    ledger.fates.set('bk-1-alloc', 'archived');
+    ledger.updates.set('42', groupSettlement('upd-b-race-1', 'b-race', [
+      { legId: 'r1', receiver: ALICE, amount: '5', allocationCid: 'bk-1-alloc', continues: true },
+    ], { payerNext: 'b-race-head-next' }));
+    return true;
+  };
+  try {
+    const res = await call('POST', `/api/distributions/${memberOf('b-race.r1')[0]}/cancel`, { party: PAYER, body: {} });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    const alice = memberOf('b-race.r1')[1];
+    assert.equal(alice.status, 'DistributionCancelled');
+    assert.equal(alice.settlementCount, '1');
+    assert.equal(ledger.allocations.has('bk-1-alloc-next'), false);
+    const books = await call('GET', '/api/batches/b-race/accounting', { party: PAYER });
+    assert.equal(books.status, 200, JSON.stringify(books.body));
+    assert.deepEqual(
+      [books.body.funded, books.body.paid, books.body.reserved, books.body.owedToRecipients, books.body.awaitingRefund, books.body.consistent],
+      ['24.0000000000', '5.0000000000', '19.0000000000', '14.0000000000', '5.0000000000', true],
+    );
+    const stranger = await call('GET', '/api/batches/b-race/accounting', { party: ALICE });
+    assert.equal(stranger.status, 403);
+  } finally {
+    ledger.onCancel = null;
+    ledger.fates.delete('bk-1-alloc');
+  }
+});
+
+test('a verified payment to a closed recipient is reported, not silently skipped', async () => {
+  seedMember('bu-1', 'b-unrec', 'r1', ALICE, '5', { status: 'DistributionCancelled' });
+  seedMember('bu-2', 'b-unrec', 'r2', BOB, '7');
+  ledger.updates.set('unrec', groupSettlement('upd-b-unrec-1', 'b-unrec', [
+    { legId: 'r1', receiver: ALICE, amount: '5', allocationCid: 'bu-1-alloc', continues: true },
+    { legId: 'r2', receiver: BOB, amount: '7', allocationCid: 'bu-2-alloc', continues: true },
+  ]));
+  const res = await call('POST', '/api/batches/b-unrec/record-settlement', { service: true, body: { settlementId: 'upd-b-unrec-1' } });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body.recorded, ['b-unrec.r2']);
+  assert.deepEqual(res.body.unrecordable, ['b-unrec.r1']);
+});
+
+test('a pause interrupted by a crash while recording is restored by reconcile', async () => {
+  seedMember('bh-1', 'b-hold', 'r1', ALICE, '5', { status: 'DistributionPaused' });
+  seedBatchAllocation('b-hold-head', 'b-hold', PAYER, { reserved: '10' });
+  ledger.updates.set('hold', groupSettlement('upd-b-hold-1', 'b-hold', [
+    { legId: 'r1', receiver: ALICE, amount: '5', allocationCid: 'bh-1-alloc', continues: true },
+  ], { payerNext: 'b-hold-head-next' }));
+  ledger.failNext = (body) => body.commands.some((command) => command.ExerciseCommand?.choice === 'RecordDistributionSettlement');
+  const crashed = await call('POST', '/api/batches/b-hold/record-settlement', { service: true, body: { settlementId: 'upd-b-hold-1' } });
+  assert.equal(crashed.status, 500);
+  assert.equal(memberOf('b-hold.r1')[1].status, 'DistributionActive');
+  ledger.allocations.delete('bh-1-alloc');
+  ledger.allocations.delete('b-hold-head');
+  seedBatchAllocation('b-hold-head-next', 'b-hold', PAYER, { reserved: '5' });
+  seedBatchAllocation('bh-1-alloc-next', 'b-hold', ALICE, { memberStreamId: 'b-hold.r1' });
+  ledger.fates.set('bh-1-alloc', 'archived');
+  ledger.updates.set('42', ledger.updates.get('hold'));
+  try {
+    const res = await call('POST', '/api/batches/b-hold/reconcile', { service: true, body: {} });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.deepEqual(res.body.recorded, ['b-hold.r1']);
+    assert.deepEqual(res.body.repaused, ['b-hold.r1']);
+    const member = memberOf('b-hold.r1')[1];
+    assert.equal(member.status, 'DistributionPaused');
+    assert.equal(member.settlementCount, '1');
+  } finally {
+    ledger.fates.delete('bh-1-alloc');
+  }
+});
+
+test('changing an amount is one transaction and waits for an in-flight payment', async () => {
+  seedMember('bz-1', 'b-chg2', 'r1', ALICE, '5', { periods: 3, settled: 1 });
+  seedMember('bz-2', 'b-chg2', 'r2', BOB, '7', { periods: 3, settled: 1 });
+  seedBatchAllocation('b-chg2-head', 'b-chg2', PAYER, { reserved: '24' });
+  const prepared = await call('POST', '/api/batches/b-chg2/prepare-settlement', { service: true, body: {} });
+  assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
+  const [aliceCid] = memberOf('b-chg2.r1');
+  const busy = await call('POST', `/api/distributions/${aliceCid}/change-amount`, { party: PAYER, body: { amountPerPeriod: '4' } });
+  assert.equal(busy.status, 409);
+  assert.equal(busy.body.reason, 'settlement_in_progress');
+  ledger.allocations.delete('b-chg2-head');
+  seedBatchAllocation('b-chg2-head-2', 'b-chg2', PAYER, { reserved: '24' });
+  let attempts = 0;
+  ledger.failNext = (body) => body.commands.some((command) => command.CreateAndExerciseCommand) && ++attempts === 1;
+  const mark = ledger.log.length;
+  const res = await call('POST', `/api/distributions/${aliceCid}/change-amount`, { party: PAYER, body: { amountPerPeriod: '4' } });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  const entries = ledger.log.slice(mark).filter((entry) => entry.kind === 'exercise' || entry.kind === 'create');
+  assert.deepEqual(entries.map((entry) => entry.choice ?? entry.kind), ['Allocation_Cancel', 'CancelDistribution', 'create', 'RecordDistributionFunding']);
+  assert.equal(new Set(entries.map((entry) => entry.commandId)).size, 1);
+  const replacement = memberOf('b-chg2.r1-2')[1];
+  assert.equal(replacement.status, 'AwaitingRecipients');
+  assert.equal(replacement.totalFunded, '8.0000000000');
+  assert.equal(replacement.currentAllocationCid, 'b-chg2-head-2');
+  const books = await call('GET', '/api/batches/b-chg2/accounting', { service: true });
+  assert.equal(books.body.consistent, true);
+  assert.equal(books.body.owedToRecipients, '22.0000000000');
 });

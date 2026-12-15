@@ -211,11 +211,17 @@ const scanFor = (stream, { drop = [] } = {}) => stream.events
   .filter((e) => e.type === 'settled' && !drop.includes(e.sequence))
   .map((e) => settleRow(stream.streamId, stream.payer, stream.legs.map((l) => [l.legId, l.receiver]), e.sequence, e.at, e.settlementId));
 
-const lifecycleDoc = (streams, coverage = {}) => ({
-  version: 1, generatedAt: at(70), operator: 'operator::1220f00d',
-  coverage: { fromOffset: '0', toOffset: '999', toRecordTime: at(70), complete: true, ...coverage },
-  streams,
-});
+const lifecycleDoc = (streams, coverage = {}) => {
+  const toRecordTime = coverage.toRecordTime ?? at(70);
+  return {
+    version: 1, generatedAt: at(70), operator: 'operator::1220f00d',
+    coverage: {
+      fromOffset: '0', toOffset: '999', snapshotOffset: '999', readThroughOffset: '999', snapshotReadAt: toRecordTime,
+      lastRecordTime: toRecordTime, toRecordTime, complete: true, stoppedReason: 'end_of_range', incompleteReasons: [], ...coverage,
+    },
+    streams,
+  };
+};
 
 function milestoneReport(streams, scan, opts = {}) {
   return buildLifecycleReport(scan, {
@@ -572,7 +578,9 @@ test('duplicate update ids are deduplicated and conflicting sequences are flagge
     ignored: [{ updateId: 'upd-dup-6-rival', recordTime: at(42.2) }],
   }]);
   assert.equal(lc.payments.filter((p) => p.streamId === 'dup' && p.sequence === 6).length, 1);
-  assert.equal(mrel(lc, 'dup/r1').qualifies, true);
+  assert.equal(mrel(lc, 'dup/r1').qualifies, false);
+  assert.deepEqual(mrel(lc, 'dup/r1').unresolvedConflicts, { sequences: [6], qualifiesIfResolved: true });
+  assert.equal(lc.milestone.status, 'incomplete');
 
   const earlierRival = { ...k6, updateId: 'upd-dup-6-rival', recordTime: at(41.9) };
   const lc2 = milestoneReport([s], [...rows, earlierRival]);
@@ -657,4 +665,97 @@ test('per-recipient batches: a replayed period for one recipient is flagged, not
   const replay = { ...attributionOf(ev), recordTime: at(8), updateId: 'upd-mc-2' };
   const lc = scanOnly([first, replay]);
   assert.equal(srel(lc, 'mc.r1/r1').settlements, 1);
+});
+
+test('lifecycle coverage comes from the ledger-end snapshot, and an uncertain export is incomplete', () => {
+  const s = lcStream('cov', PAYER_A, [['r1', R1]]);
+  const early = milestoneReport([s], scanFor(s), { coverage: { snapshotReadAt: at(50), lastRecordTime: at(49), toRecordTime: at(50) } });
+  assert.equal(early.milestone.lifecycleCoverage.coveredTo, at(50));
+  assert.equal(early.milestone.lifecycleCoverage.coversWindow, false);
+  assert.equal(mrel(early, 'cov/r1').activeThroughoutWindow.status, 'pending');
+  assert.equal(early.milestone.status, 'incomplete');
+
+  const legacy = milestoneReport([s], scanFor(s), { coverage: { snapshotOffset: undefined, snapshotReadAt: undefined, readThroughOffset: undefined } });
+  assert.equal(legacy.milestone.lifecycleCoverage.complete, false);
+  assert.deepEqual(legacy.milestone.lifecycleCoverage.incompleteReasons, ['snapshot_unknown']);
+  assert.equal(legacy.milestone.status, 'incomplete');
+
+  const notReached = milestoneReport([s], scanFor(s), { coverage: { readThroughOffset: '700' } });
+  assert.deepEqual(notReached.milestone.lifecycleCoverage.incompleteReasons, ['snapshot_not_reached']);
+  assert.equal(notReached.milestone.status, 'incomplete');
+
+  const stopped = milestoneReport([s], scanFor(s), {
+    coverage: { complete: false, stoppedReason: 'offset_not_advancing', readThroughOffset: '400', incompleteReasons: ['offset_not_advancing: at offset 400'] },
+  });
+  assert.deepEqual(stopped.milestone.lifecycleCoverage.incompleteReasons, [
+    'export_incomplete:offset_not_advancing', 'snapshot_not_reached', 'export:offset_not_advancing: at offset 400',
+  ]);
+  assert.ok(stopped.milestone.incompleteReasons.includes('lifecycle_coverage_incomplete'));
+  assert.equal(stopped.milestone.status, 'incomplete');
+});
+
+test('an unresolved settlement conflict on a featured relationship blocks a pass and that relationship does not count', () => {
+  const clean = lcStream('clean', PAYER_A, [['r1', R1]]);
+  const disputed = lcStream('disp', PAYER_B, [['r1', R2]]);
+  const rows = scanFor(disputed);
+  const rival = { ...rows.find((r) => r.sequence === 7), updateId: 'upd-disp-7-rival', recordTime: at(49.5) };
+  const lc = milestoneReport([clean, disputed], [...scanFor(clean), ...rows, rival], { targetApps: 1, targetStreams: 1 });
+  const r = mrel(lc, 'disp/r1');
+  assert.equal(r.activeThroughoutWindow.status, 'pass');
+  assert.equal(r.scheduledSettlementsSucceeded.status, 'pass');
+  assert.equal(r.qualifies, false);
+  assert.ok(r.reasons.includes('unresolved_settlement_conflict:7'));
+  const m = lc.milestone;
+  assert.equal(m.qualifyingStreams.count, 1);
+  assert.deepEqual(m.verifiedFeaturedApps.apps, ['app-a']);
+  assert.equal(m.status, 'incomplete');
+  assert.deepEqual(m.incompleteReasons, ['unresolved_settlement_conflicts']);
+  assert.deepEqual(m.unresolvedConflicts.relationships, [{ relationship: 'disp/r1', app: 'app-b', sequences: [7], qualifiesIfResolved: true }]);
+  assert.match(m.unresolvedConflicts.policy, /incomplete until reconciled/);
+
+  const ecosystem = lcStream('eco', PAYER_C, [['r1', R3]], {
+    extra: [{ type: 'settled', at: at(35.5), updateId: 'x', sequence: 5, settlementId: 'upd-eco-5-again', exhausted: false }],
+  });
+  const lc2 = milestoneReport([clean, ecosystem], [...scanFor(clean), ...scanFor(ecosystem)], { targetApps: 1, targetStreams: 1 });
+  assert.equal(mrel(lc2, 'eco/r1').qualifies, false);
+  assert.deepEqual(lc2.milestone.unresolvedConflicts.relationships, []);
+  assert.equal(lc2.milestone.status, 'passed');
+});
+
+test('A is clamped to the scheduled start, scheduled end and funding deadline', () => {
+  const early = lcStream('early', PAYER_A, [['r1', R1]], { settled: weekly(33, 4) });
+  early.startTime = at(33);
+  const er = mrel(milestoneReport([early], scanFor(early)), 'early/r1').activeThroughoutWindow;
+  assert.equal(er.status, 'fail');
+  assert.deepEqual(er.reasons, ['not_active_at_window_start']);
+  assert.equal(er.activatedInWindowAt, at(33));
+
+  const deadline = lcStream('dl', PAYER_A, [['r1', R1]]);
+  deadline.events.find((e) => e.type === 'funded').settlementDeadline = at(50);
+  const dr = mrel(milestoneReport([deadline], scanFor(deadline)), 'dl/r1').activeThroughoutWindow;
+  assert.deepEqual(dr.reasons, ['funding_deadline_in_window']);
+  assert.equal(dr.interval.closedAt, at(50));
+  assert.equal(dr.interval.fundingDeadline, at(50));
+
+  const ended = lcStream('end', PAYER_A, [['r1', R1]], { settled: weekly(0, 7) });
+  ended.endTime = at(55);
+  assert.deepEqual(mrel(milestoneReport([ended], scanFor(ended)), 'end/r1').activeThroughoutWindow.reasons, ['scheduled_end_in_window']);
+
+  const authorizedEarly = lcStream('ae', PAYER_A, [['r1', R1]], { start: 20, activated: 10, settled: weekly(20, 6) });
+  authorizedEarly.events.find((e) => e.type === 'funded').at = at(9);
+  authorizedEarly.events.sort((x, y) => Date.parse(x.at) - Date.parse(y.at));
+  const ar = mrel(milestoneReport([authorizedEarly], scanFor(authorizedEarly)), 'ae/r1').activeThroughoutWindow;
+  assert.equal(ar.status, 'pass');
+  assert.equal(ar.interval.activatedAt, at(20));
+  assert.equal(ar.interval.activationRecordedAt, at(10));
+
+  const noDeadline = lcStream('nd', PAYER_A, [['r1', R1]]);
+  delete noDeadline.events.find((e) => e.type === 'funded').settlementDeadline;
+  assert.deepEqual(mrel(milestoneReport([noDeadline], scanFor(noDeadline)), 'nd/r1').activeThroughoutWindow.reasons, ['funding_deadline_unknown']);
+
+  const noSchedule = lcStream('ns2', PAYER_A, [['r1', R1]]);
+  delete noSchedule.endTime;
+  const nr = mrel(milestoneReport([noSchedule], scanFor(noSchedule)), 'ns2/r1');
+  assert.deepEqual(nr.activeThroughoutWindow.reasons, ['invalid_schedule']);
+  assert.equal(nr.qualifies, false);
 });

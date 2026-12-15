@@ -391,6 +391,40 @@ export function verifySettlementTransaction(
   };
 }
 
+export async function allocationCancelCommand(input: {
+  readonly operator: string;
+  readonly allocationCid: string;
+  readonly registryApiUrl: string;
+  readonly registryToken?: string | undefined;
+}): Promise<{ command: unknown; disclosedContracts: ReadonlyArray<unknown> }> {
+  const context = await fetchAllocationV2ChoiceContext({
+    registryApiUrl: input.registryApiUrl,
+    allocationId: input.allocationCid,
+    action: 'cancel',
+    token: input.registryToken,
+  });
+  return {
+    command: exerciseCommand(
+      ALLOCATION_V2_INTERFACE_ID,
+      input.allocationCid,
+      'Allocation_Cancel',
+      buildAllocationCancelV2Json({ actors: [input.operator], choiceContextValues: context.values }),
+    ),
+    disclosedContracts: context.disclosedContracts ?? [],
+  };
+}
+
+export function mergeDisclosures(lists: ReadonlyArray<ReadonlyArray<unknown>>): unknown[] {
+  const seen = new Map<string, unknown>();
+  for (const list of lists) {
+    for (const entry of list) {
+      const key = String((entry as { contractId?: unknown }).contractId ?? JSON.stringify(entry));
+      if (!seen.has(key)) seen.set(key, entry);
+    }
+  }
+  return [...seen.values()];
+}
+
 export async function cancelStreamAllocation(input: {
   readonly operator: string;
   readonly allocationCid: string;

@@ -15,13 +15,14 @@ interface StoreShape {
   activatedAt: Record<string, string>;
   names: Record<string, string>;
   replacements: Record<string, string>;
+  holds: Record<string, true>;
   creates: Array<{ payer: string; at: number; streamId: string }>;
 }
 
 const CREATE_HISTORY_MS = 24 * 60 * 60 * 1000;
 
 export class DistributionStore {
-  private state: StoreShape = { activatedAt: {}, names: {}, replacements: {}, creates: [] };
+  private state: StoreShape = { activatedAt: {}, names: {}, replacements: {}, holds: {}, creates: [] };
 
   constructor(private readonly file: string | undefined) {
     if (file) acquireStateLock(file);
@@ -31,6 +32,7 @@ export class DistributionStore {
         activatedAt: parsed.activatedAt ?? {},
         names: parsed.names ?? {},
         replacements: parsed.replacements ?? {},
+        holds: parsed.holds ?? {},
         creates: Array.isArray(parsed.creates) ? parsed.creates : [],
       };
     }
@@ -68,6 +70,24 @@ export class DistributionStore {
     if (this.state.replacements[previous] === next) return;
     this.state.replacements[previous] = next;
     this.persist();
+  }
+
+  held(streamId: string): boolean {
+    return this.state.holds[streamId] === true;
+  }
+
+  setHolds(streamIds: ReadonlyArray<string>, hold: boolean): void {
+    let changed = false;
+    for (const streamId of streamIds) {
+      if (hold && !this.state.holds[streamId]) {
+        this.state.holds[streamId] = true;
+        changed = true;
+      } else if (!hold && this.state.holds[streamId]) {
+        delete this.state.holds[streamId];
+        changed = true;
+      }
+    }
+    if (changed) this.persist();
   }
 
   recordCreate(payer: string, streamId: string, at: Date): void {

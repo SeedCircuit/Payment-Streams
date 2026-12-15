@@ -432,7 +432,7 @@ async function batchRecords(batchId) {
 }
 
 async function tickBatch(batchId, members, live) {
-  if (members.every(memberFinished)) return 'idle';
+  if (members.every(memberFinished) && !live.some((a) => a.batchId === batchId)) return 'idle';
   const reconciled = await proxy('POST', `/api/batches/${batchId}/reconcile`, {}, SERVICE_TOKEN);
   if (reconciled.status !== 200) {
     log(`${batchId}: reconcile HTTP ${reconciled.status} ${reconciled.json?.reason ?? ''} ${reconciled.json?.error ?? ''}`.trim());
@@ -440,9 +440,15 @@ async function tickBatch(batchId, members, live) {
   }
   const state = reconciled.json.state;
   for (const streamId of reconciled.json.recorded ?? []) log(`${streamId}: recovered a committed payment`);
+  for (const streamId of reconciled.json.activated ?? []) log(`${streamId}: authorization was recorded earlier; payments active`);
+  for (const streamId of reconciled.json.repaused ?? []) log(`${streamId}: paused again after recording a payment`);
+  if (reconciled.json.reserveShortfall) {
+    log(`${batchId}: reserve is ${reconciled.json.reserveShortfall} below what recipients are owed`);
+    return 'reserve_shortfall';
+  }
   for (const streamId of reconciled.json.funded ?? []) log(`${streamId}: funded from the batch reserve`);
   if (state === 'released') {
-    log(`${batchId}: funding released (${reconciled.json.reason}); batch cancelled`);
+    log(`${batchId}: funding released (${reconciled.json.reason})`);
     return 'released';
   }
   let current = state === 'idle' && !reconciled.json.funded ? members : await batchRecords(batchId);
@@ -474,16 +480,14 @@ async function tickBatch(batchId, members, live) {
     );
     const authorizationId = allocation?.meta['cantonstreams.dev/recipient-authorization-id'];
     if (!authorizationId) continue;
-    await proxyOk(
+    const recorded = await proxyOk(
       'POST',
       `/api/distributions/${rec.contractId}/record-recipient-authorization`,
       { receiverAccount: { owner: receiver.owner, id: receiver.id ?? '' }, authorizationId, allocationCid: allocation.cid },
       SERVICE_TOKEN,
       'record-recipient-authorization',
     );
-    const authorized = await record(rec.streamId);
-    await proxyOk('POST', `/api/distributions/${authorized.contractId}/activate`, {}, SERVICE_TOKEN, 'activate');
-    log(`${rec.streamId}: ${receiver.owner.split('::')[0]} authorized; payments active`);
+    log(`${rec.streamId}: ${receiver.owner.split('::')[0]} authorized${recorded.activated ? '; payments active' : ''}`);
   }
   current = await batchRecords(batchId);
   if (!current.some((rec) => rec.status === 'DistributionActive')) return 'idle';
@@ -508,6 +512,10 @@ async function tickBatch(batchId, members, live) {
     'record-settlement',
   );
   log(`${batchId}: recorded ${recorded.recorded?.length ?? 0} payment(s)`);
+  if (recorded.unrecordable?.length) {
+    log(`${batchId}: paid closed recipient(s) ${recorded.unrecordable.join(', ')}; needs inspection`);
+    return 'unrecordable_payment';
+  }
   return 'settled';
 }
 
@@ -530,8 +538,10 @@ async function tick(only) {
   for (const [batchId, members] of batches) {
     try {
       const reason = await tickBatch(batchId, members, live);
-      if (reason === 'reconcile_blocked' || !QUIET_SETTLE_REASONS.has(reason) && !['idle', 'released', 'awaiting_funding'].includes(reason)) {
-        problems.push({ streamId: batchId, problem: reason === 'reconcile_blocked' ? reason : `settle_${reason}` });
+      if (['reconcile_blocked', 'reserve_shortfall', 'unrecordable_payment'].includes(reason)) {
+        problems.push({ streamId: batchId, problem: reason });
+      } else if (!QUIET_SETTLE_REASONS.has(reason) && !['idle', 'released', 'awaiting_funding', 'settlement_in_progress'].includes(reason)) {
+        problems.push({ streamId: batchId, problem: `settle_${reason}` });
       }
     } catch (err) {
       problems.push({ streamId: batchId, problem: err.message.slice(0, 200) });

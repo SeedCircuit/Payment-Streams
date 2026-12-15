@@ -31,11 +31,12 @@ function scheduleOf(args) {
   const periodSeconds = Number(args.periodSeconds);
   const startMs = Date.parse(args.startTime);
   const endMs = args.endTime ? Date.parse(args.endTime) : Number.NaN;
+  const known = Number.isFinite(startMs);
   return {
     periodSeconds,
-    startTime: new Date(startMs).toISOString(),
-    endTime: Number.isFinite(endMs) ? new Date(endMs).toISOString() : null,
-    scheduledPeriods: Number.isFinite(endMs) ? Math.floor((endMs - startMs) / (periodSeconds * 1000)) : null,
+    startTime: known ? new Date(startMs).toISOString() : null,
+    endTime: Number.isFinite(endMs) ? new Date(endMs).toISOString() : args.endTime ? String(args.endTime) : null,
+    scheduledPeriods: known && Number.isFinite(endMs) ? Math.floor((endMs - startMs) / (periodSeconds * 1000)) : null,
   };
 }
 
@@ -60,7 +61,9 @@ function choiceDetail(type, argument, nextRecord) {
   return {};
 }
 
-export function buildLifecycle(updates, { operator, fromOffset, toOffset, complete, generatedAt }) {
+export function buildLifecycle(updates, {
+  operator, fromOffset, toOffset, snapshotReadAt, readThroughOffset, complete, stoppedReason = null, incompleteReasons = [], pages = null, generatedAt,
+}) {
   const streams = new Map();
   const streamOfContract = new Map();
   let lastRecordTime = null;
@@ -80,6 +83,7 @@ export function buildLifecycle(updates, { operator, fromOffset, toOffset, comple
         receiver: leg.receiver?.owner ?? null,
         amountPerPeriod: legAmount(leg, args.grossAmountPerPeriod),
       })),
+      currentSettlementDeadline: args.currentSettlementDeadline ? new Date(args.currentSettlementDeadline).toISOString() : null,
       status: args.status,
     });
     return stream;
@@ -112,6 +116,13 @@ export function buildLifecycle(updates, { operator, fromOffset, toOffset, comple
       stream.events.push({ type, ...base, ...choiceDetail(type, event.choiceArgument ?? {}, nextRecord) });
     }
   }
+  const snapshotKnown = Number.isFinite(Date.parse(snapshotReadAt ?? '')) && toOffset !== null && Number.isFinite(Number(toOffset));
+  const throughOffset = readThroughOffset ?? (complete === true ? toOffset : null);
+  const reachedSnapshot = snapshotKnown && throughOffset !== null && String(throughOffset) === String(toOffset);
+  const reasons = [...incompleteReasons];
+  if (complete === true && !snapshotKnown) reasons.push('snapshot_unknown');
+  else if (complete === true && !reachedSnapshot) reasons.push('snapshot_not_reached');
+  const isComplete = complete === true && reachedSnapshot;
   return {
     version: 1,
     generatedAt,
@@ -119,12 +130,83 @@ export function buildLifecycle(updates, { operator, fromOffset, toOffset, comple
     coverage: {
       fromOffset: String(fromOffset),
       toOffset: String(toOffset),
+      snapshotOffset: snapshotKnown ? String(toOffset) : null,
+      snapshotReadAt: snapshotKnown ? new Date(snapshotReadAt).toISOString() : null,
+      readThroughOffset: throughOffset === null ? null : String(throughOffset),
       lastRecordTime,
-      toRecordTime: complete ? generatedAt : lastRecordTime,
-      complete,
+      toRecordTime: isComplete ? new Date(snapshotReadAt).toISOString() : lastRecordTime,
+      complete: isComplete,
+      stoppedReason,
+      incompleteReasons: isComplete ? [] : reasons,
+      pages,
     },
     streams: [...streams.values()].sort((a, b) => a.streamId.localeCompare(b.streamId)),
   };
+}
+
+const offsetOf = (item) => Number(Object.values(item?.update ?? {})[0]?.value?.offset);
+
+const historyRequest = (operator, beginExclusive, endInclusive) => ({
+  beginExclusive,
+  endInclusive,
+  verbose: false,
+  updateFormat: {
+    includeTransactions: {
+      eventFormat: {
+        filtersByParty: {
+          [operator]: {
+            cumulative: [{ identifierFilter: { TemplateFilter: { value: { templateId: RECORD_TEMPLATE, includeCreatedEventBlob: false } } } }],
+          },
+        },
+        verbose: false,
+      },
+      transactionShape: 'TRANSACTION_SHAPE_LEDGER_EFFECTS',
+    },
+  },
+});
+
+export async function collectHistory({ call, operator, fromOffset = 0, pageSize = 200, maxPages = 10_000, now = () => new Date().toISOString() }) {
+  const snapshotReadAt = now();
+  const toOffset = Number((await call('/v2/state/ledger-end'))?.offset);
+  const result = {
+    updates: [], toOffset, snapshotReadAt, readThroughOffset: fromOffset,
+    complete: false, stoppedReason: null, incompleteReasons: [], pages: 0,
+  };
+  const stop = (reason, detail) => {
+    result.stoppedReason = reason;
+    result.incompleteReasons.push(detail ? `${reason}: ${detail}` : reason);
+    return result;
+  };
+  const finish = (reason) => {
+    result.complete = true;
+    result.stoppedReason = reason;
+    result.readThroughOffset = toOffset;
+    return result;
+  };
+  if (!Number.isInteger(toOffset) || toOffset < 0) return stop('ledger_end_invalid');
+  if (!Number.isInteger(fromOffset) || fromOffset < 0 || fromOffset > toOffset) return stop('begin_offset_invalid');
+  if (!Number.isInteger(pageSize) || pageSize < 1) return stop('page_size_invalid');
+  let cursor = fromOffset;
+  try {
+    while (cursor < toOffset) {
+      if (result.pages >= maxPages) return stop('page_cap', `stopped at offset ${cursor}`);
+      result.pages += 1;
+      const page = await call(`/v2/updates?limit=${pageSize}`, historyRequest(operator, cursor, toOffset));
+      if (!Array.isArray(page)) return stop('unexpected_response', `at offset ${cursor}`);
+      if (page.length > pageSize) return stop('page_over_limit', `at offset ${cursor}`);
+      const offsets = page.map(offsetOf);
+      if (offsets.some((o) => !Number.isInteger(o))) return stop('offset_unreadable', `after offset ${cursor}`);
+      if (offsets.some((o) => o > toOffset)) return stop('offset_beyond_snapshot', `after offset ${cursor}`);
+      if (offsets.some((o) => o <= cursor)) return stop('offset_not_advancing', `at offset ${cursor}`);
+      result.updates.push(...page);
+      if (page.length < pageSize) return finish('end_of_range');
+      cursor = Math.max(...offsets);
+      result.readThroughOffset = cursor;
+    }
+  } catch (err) {
+    return stop('error', `at offset ${cursor}: ${err.message}`);
+  }
+  return finish('reached_snapshot');
 }
 
 async function main() {
@@ -134,6 +216,7 @@ async function main() {
   const out = env('OUT', 'distribution-lifecycle.json');
   const fromOffset = Number(env('BEGIN_OFFSET', '0'));
   const pageSize = Number(env('PAGE_SIZE', '200'));
+  const maxPages = Number(env('MAX_PAGES', '10000'));
   const tokenFile = env('LEDGER_TOKEN_FILE');
   const token = tokenFile ? readFileSync(tokenFile, 'utf8').trim() : env('LEDGER_TOKEN');
   if (!operator) {
@@ -149,54 +232,26 @@ async function main() {
     if (!res.ok) throw new Error(`${path} HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
     return res.json();
   };
-  const generatedAt = new Date().toISOString();
-  const toOffset = Number((await call('/v2/state/ledger-end')).offset);
-  const updates = [];
-  let cursor = fromOffset;
-  let complete = true;
+  let history;
   try {
-    while (cursor < toOffset) {
-      const page = await call(`/v2/updates?limit=${pageSize}`, {
-        beginExclusive: cursor,
-        endInclusive: toOffset,
-        verbose: false,
-        updateFormat: {
-          includeTransactions: {
-            eventFormat: {
-              filtersByParty: {
-                [operator]: {
-                  cumulative: [{ identifierFilter: { TemplateFilter: { value: { templateId: RECORD_TEMPLATE, includeCreatedEventBlob: false } } } }],
-                },
-              },
-              verbose: false,
-            },
-            transactionShape: 'TRANSACTION_SHAPE_LEDGER_EFFECTS',
-          },
-        },
-      });
-      const offsets = (Array.isArray(page) ? page : [])
-        .map((item) => Number(Object.values(item?.update ?? {})[0]?.value?.offset))
-        .filter(Number.isFinite);
-      updates.push(...(Array.isArray(page) ? page : []));
-      if (offsets.length === 0) break;
-      const next = Math.max(...offsets);
-      if (next <= cursor) break;
-      cursor = next;
-    }
+    history = await collectHistory({ call, operator, fromOffset, pageSize, maxPages });
   } catch (err) {
-    complete = false;
-    console.error(`history read stopped at offset ${cursor}: ${err.message}`);
+    console.error(`error: could not read the ledger end: ${err.message}`);
+    process.exit(2);
   }
-  const lifecycle = buildLifecycle(updates, { operator, fromOffset, toOffset, complete, generatedAt });
+  const lifecycle = buildLifecycle(history.updates, { operator, fromOffset, ...history, generatedAt: new Date().toISOString() });
   const tmp = `${out}.tmp`;
   writeFileSync(tmp, JSON.stringify(lifecycle, null, 2));
   renameSync(tmp, out);
+  const { coverage } = lifecycle;
   const partial = lifecycle.streams.filter((stream) => !stream.historyComplete).length;
   console.error(
-    `${lifecycle.streams.length} stream(s), ${updates.length} update(s), offsets ${fromOffset}..${toOffset}, ` +
-      `${complete ? 'complete' : 'INCOMPLETE'}${partial ? `, ${partial} created before BEGIN_OFFSET` : ''} -> ${out}`,
+    `${lifecycle.streams.length} stream(s), ${history.updates.length} update(s), offsets ${fromOffset}..${coverage.toOffset} ` +
+      `(ledger end read at ${coverage.snapshotReadAt}), ` +
+      `${coverage.complete ? `complete (${coverage.stoppedReason})` : `INCOMPLETE (${coverage.incompleteReasons.join('; ')})`}` +
+      `${partial ? `, ${partial} created before BEGIN_OFFSET` : ''} -> ${out}`,
   );
-  process.exit(complete ? 0 : 1);
+  process.exit(coverage.complete ? 0 : 1);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) await main();
