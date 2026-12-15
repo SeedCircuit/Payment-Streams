@@ -328,6 +328,23 @@ test('B fails on one missing due settlement and on a late one', () => {
   assert.equal(lc.milestone.activeThroughoutWindow.activeOnly, 2);
 });
 
+test('B times a payment by its corroborated settlement, not by when it was recorded', () => {
+  const s = lcStream('recov', PAYER_A, [['r1', R1]], {
+    settled: weekly(0, 9).map(([d, k]) => (k === 6 ? [d + 2, k, { settledAt: at(d) }] : [d, k])),
+  });
+  const scan = s.events
+    .filter((e) => e.type === 'settled')
+    .map((e) => settleRow('recov', PAYER_A, [['r1', R1]], e.sequence, e.settledAt, e.settlementId));
+  const b = mrel(milestoneReport([s], scan), 'recov/r1').scheduledSettlementsSucceeded;
+  assert.equal(b.status, 'pass');
+  assert.equal(b.late, 0);
+  assert.deepEqual(b.recordedLateSequences, [6]);
+  const six = b.paymentTimes.find((p) => p.sequence === 6);
+  assert.equal(six.paidAtSource, 'scan_settlement');
+  assert.equal(six.paidAt, at(42));
+  assert.equal(six.recordedAt, at(44));
+});
+
 test('B treats a settlement inside the grace period as on time', () => {
   const s = lcStream('grace', PAYER_A, [['r1', R1]], {
     settled: weekly(0, 9).map(([d, k]) => (k === 6 ? [d + 0.9, k] : [d, k])),

@@ -188,15 +188,40 @@ every tick, also:
 - reports `reserveShortfall` if the reservation on the ledger is below what the
   live recipients are owed. The operator flags it in its heartbeat.
 
-A payment to a recipient whose stream is already closed is reported as
-`unrecordable` rather than skipped.
+A payment to a recipient whose stream is already closed opens a reconciliation
+incident. Incidents are kept in the proxy's state file until the operator
+resolves them, are listed by `GET /api/batches/incidents` (service token or
+operator readers) and raise a `reconciliation_incident` alert in
+`distribution-health.mjs`. Resolve one with
+`POST /api/batches/:batchId/incidents/:incidentId/resolve` and a `resolution`
+note (service token).
+
+While a prepared payment may still commit, amount changes and funding of
+replacement streams answer `409 settlement_in_progress`. The marker is kept in
+the proxy's state file, so it survives a restart. It is cleared when the
+payer's reservation is consumed (the payment is then recorded), when the
+operator reports a rejected submission with
+`POST /api/batches/:batchId/settlement-rejected`, or once
+`PROXY_SETTLEMENT_SUBMISSION_WINDOW_SECONDS` (default 600) has passed, longer
+than a submitted transaction can take to commit. Set
+`PROXY_BATCH_AMOUNT_CHANGES=disabled` to turn amount changes off; recipients
+can still be stopped and a new batch created.
 
 `GET /api/batches/:batchId/accounting` (payer, operator readers or the service
-token) reports the batch's books: `funded`, `paid`, `reserved` (on the ledger),
-`owedToRecipients`, `awaitingRefund` (stopped recipients' shares returned with
-the next payment) and `refunded`. `consistent` is true when
-funded = paid + reserved + refunded with nothing negative and the reservation
-covers what recipients are owed.
+token) reports the batch's books from the stream records: `funded`, `paid`,
+`reserved` (on the ledger), `owedToRecipients` and `awaitingRefund` (stopped
+recipients' shares returned with the next payment). `consistent` is true when
+those add up and the reservation covers what recipients are owed.
+
+`verification` checks the same books against the ledger, for Canton Coin. It
+starts at the payer's funding allocation and follows it through every
+transaction that consumed it: each payment, the share returned to the payer and
+the amount carried into the next reservation, or the release. Every transaction
+must move exactly what came in. `refunded.calculated` is derived from the
+records; `refunded.verified` is what the payer actually received back.
+`verification.discrepancies` lists every total or per-recipient payment where
+the records and the ledger disagree. `reconciled` is true only when the books
+are consistent, verified, free of discrepancies and have no open incident.
 
 ## Recording a settlement
 

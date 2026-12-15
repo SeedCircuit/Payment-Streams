@@ -25,6 +25,7 @@ const ledger = {
   allocations: new Map(),
   stuck: new Set(),
   fates: new Map(),
+  createArgs: new Map(),
   updates: new Map(),
   onCancel: null,
   onRecordChoice: null,
@@ -226,8 +227,12 @@ function handleLedger(req, res, body) {
   }
   if (req.url === '/v2/events/events-by-contract-id') {
     const fate = ledger.fates.get(body.contractId);
-    if (fate === 'archived') return json(res, 200, { created: {}, archived: { archivedEvent: { offset: 42 } } });
-    if (ledger.allocations.has(body.contractId) || fate === 'live') return json(res, 200, { created: {} });
+    const createArgument = ledger.createArgs.get(body.contractId);
+    const created = createArgument ? { createdEvent: { createArgument } } : {};
+    if (fate === 'archived' || fate?.offset) {
+      return json(res, 200, { created, archived: { archivedEvent: { offset: fate?.offset ?? 42 } } });
+    }
+    if (ledger.allocations.has(body.contractId) || fate === 'live') return json(res, 200, { created });
     return json(res, 404, { code: 'NOT_FOUND' });
   }
   if (req.url === '/v2/updates/update-by-id') {
@@ -297,6 +302,10 @@ before(async () => {
     REGISTRY_API_URL: ledgerUrl,
     CC_ADMIN_PARTY: CC_ADMIN,
   };
+  await startProxy();
+});
+
+async function startProxy() {
   proxy = spawn(process.execPath, [fileURLToPath(new URL('../dist/index.js', import.meta.url))], {
     env: proxyEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -310,7 +319,14 @@ before(async () => {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   throw new Error(`proxy did not start:\n${output}`);
-});
+}
+
+async function restartProxy() {
+  const exited = new Promise((resolve) => proxy.once('exit', resolve));
+  proxy.kill('SIGKILL');
+  await exited;
+  await startProxy();
+}
 
 after(async () => {
   if (proxy && proxy.exitCode === null) {
@@ -890,8 +906,8 @@ function seedBatchAllocation(cid, batchId, authorizer, { reserved, memberStreamI
   });
 }
 
-function groupSettlement(updateId, batchId, legs, { periods, delivered = {}, payerNext = `${batchId}-head-next` } = {}) {
-  const allocations = [{ allocationCid: `${batchId}-head` }, ...legs.map((leg) => ({ allocationCid: leg.allocationCid }))];
+function groupSettlement(updateId, batchId, legs, { periods, delivered = {}, payerNext = `${batchId}-head-next`, head = `${batchId}-head`, payerReturned, payerLocked } = {}) {
+  const allocations = [{ allocationCid: head }, ...legs.map((leg) => ({ allocationCid: leg.allocationCid }))];
   const results = [
     { output: { tag: 'AllocationResult_Settled', value: { nextIterationAllocationCid: payerNext } } },
     ...legs.map((leg) => ({
@@ -910,6 +926,12 @@ function groupSettlement(updateId, batchId, legs, { periods, delivered = {}, pay
         createArgument: { owner: leg.receiver, amount: { initialAmount: delivered[leg.legId] ?? leg.amount } },
       },
     })),
+    ...(payerReturned
+      ? [{ CreatedEvent: { contractId: `${updateId}-change`, templateId: 'pkg:Splice.Amulet:Amulet', createArgument: { owner: PAYER, amount: { initialAmount: payerReturned } } } }]
+      : []),
+    ...(payerLocked
+      ? [{ CreatedEvent: { contractId: `${updateId}-locked`, templateId: 'pkg:Splice.Amulet:LockedAmulet', createArgument: { amulet: { owner: PAYER, amount: { initialAmount: payerLocked } } } } }]
+      : []),
   ];
   return {
     update: {
@@ -1340,4 +1362,128 @@ test('changing an amount is one transaction and waits for an in-flight payment',
   const books = await call('GET', '/api/batches/b-chg2/accounting', { service: true });
   assert.equal(books.body.consistent, true);
   assert.equal(books.body.owedToRecipients, '22.0000000000');
+});
+
+function patchMember(streamId, fields) {
+  const [cid, record] = memberOf(streamId);
+  ledger.records.set(cid, { ...record, ...fields });
+}
+
+test('accounting traces payments and refunds through the ledger and flags what the records miss', async () => {
+  seedMember('bv-1', 'b-ver', 'r1', ALICE, '5', { authorized: false });
+  seedMember('bv-2', 'b-ver', 'r2', BOB, '7', { authorized: false });
+  patchMember('b-ver.r1', {
+    status: 'DistributionCompleted', settlementCount: '2', totalGrossSettled: '10.0000000000', currentAllocationCid: null, originalAllocationId: 'b-ver-head',
+  });
+  patchMember('b-ver.r2', {
+    status: 'DistributionCancelled', settlementCount: '1', totalGrossSettled: '7.0000000000', currentAllocationCid: null, originalAllocationId: 'b-ver-head',
+  });
+  ledger.createArgs.set('b-ver-head', { allocation: { nextIterationFunding: { Amulet: '24.0000000000' } } });
+  ledger.fates.set('b-ver-head', { offset: '101' });
+  ledger.fates.set('b-ver-head-2', { offset: '102' });
+  ledger.updates.set('101', groupSettlement('upd-b-ver-1', 'b-ver', [
+    { legId: 'r1', receiver: ALICE, amount: '5', allocationCid: 'bv-1-alloc', continues: true },
+    { legId: 'r2', receiver: BOB, amount: '7', allocationCid: 'bv-2-alloc', continues: true },
+  ], { payerNext: 'b-ver-head-2', payerLocked: '12' }));
+  ledger.updates.set('102', groupSettlement('upd-b-ver-2', 'b-ver', [
+    { legId: 'r1', receiver: ALICE, amount: '5', allocationCid: 'bv-1-alloc-next', sequence: 2 },
+  ], { head: 'b-ver-head-2', payerNext: null, payerReturned: '7' }));
+  try {
+    const books = await call('GET', '/api/batches/b-ver/accounting', { service: true });
+    assert.equal(books.status, 200, JSON.stringify(books.body));
+    assert.deepEqual(books.body.refunded, { calculated: '7.0000000000', verified: '7.0000000000' });
+    assert.equal(books.body.verification.status, 'verified');
+    assert.deepEqual(
+      [books.body.verification.funded, books.body.verification.paid, books.body.verification.reserved],
+      ['24.0000000000', '17.0000000000', '0.0000000000'],
+    );
+    assert.deepEqual(books.body.verification.transactions.map((step) => [step.kind, step.paid, step.refunded]), [
+      ['settlement', '12.0000000000', '0.0000000000'],
+      ['settlement', '5.0000000000', '7.0000000000'],
+    ]);
+    assert.deepEqual(books.body.verification.discrepancies, []);
+    assert.equal(books.body.reconciled, true);
+
+    patchMember('b-ver.r1', { settlementCount: '1', totalGrossSettled: '5.0000000000' });
+    const missed = await call('GET', '/api/batches/b-ver/accounting', { service: true });
+    assert.equal(missed.body.reconciled, false);
+    assert.deepEqual(missed.body.refunded, { calculated: '12.0000000000', verified: '7.0000000000' });
+    assert.ok(missed.body.verification.discrepancies.some((entry) => entry.streamId === 'b-ver.r1' && entry.recorded === '5.0000000000' && entry.ledger === '10.0000000000'));
+    assert.ok(missed.body.verification.discrepancies.some((entry) => entry.field === 'refunded'));
+  } finally {
+    for (const cid of ['b-ver-head', 'b-ver-head-2']) ledger.fates.delete(cid);
+    ledger.updates.delete('101');
+    ledger.updates.delete('102');
+  }
+});
+
+test('a payment to a closed recipient opens an incident that survives a restart until it is resolved', async () => {
+  seedMember('bi-1', 'b-inc', 'r1', ALICE, '5', { status: 'DistributionCancelled' });
+  seedMember('bi-2', 'b-inc', 'r2', BOB, '7');
+  seedBatchAllocation('b-inc-head', 'b-inc', PAYER, { reserved: '14' });
+  ledger.updates.set('inc', groupSettlement('upd-b-inc-1', 'b-inc', [
+    { legId: 'r1', receiver: ALICE, amount: '5', allocationCid: 'bi-1-alloc', continues: true },
+    { legId: 'r2', receiver: BOB, amount: '7', allocationCid: 'bi-2-alloc', continues: true },
+  ]));
+  const recorded = await call('POST', '/api/batches/b-inc/record-settlement', { service: true, body: { settlementId: 'upd-b-inc-1' } });
+  assert.equal(recorded.status, 200, JSON.stringify(recorded.body));
+  assert.deepEqual(recorded.body.unrecordable, ['b-inc.r1']);
+  ledger.allocations.delete('b-inc-head');
+  ledger.allocations.delete('bi-2-alloc');
+  seedBatchAllocation('b-inc-head-next', 'b-inc', PAYER, { reserved: '7' });
+  seedBatchAllocation('bi-2-alloc-next', 'b-inc', BOB, { memberStreamId: 'b-inc.r2' });
+  await restartProxy();
+  const id = 'b-inc:upd-b-inc-1:unrecordable_payment';
+  const listed = await call('GET', '/api/batches/incidents', { service: true });
+  assert.equal(listed.status, 200, JSON.stringify(listed.body));
+  assert.deepEqual(listed.body.find((incident) => incident.id === id)?.streamIds, ['b-inc.r1']);
+  assert.equal((await call('GET', '/api/batches/incidents', { party: PAYER })).status, 403);
+  const reconciled = await call('POST', '/api/batches/b-inc/reconcile', { service: true, body: {} });
+  assert.equal(reconciled.status, 200, JSON.stringify(reconciled.body));
+  assert.deepEqual(reconciled.body.incidents, [id]);
+  const books = await call('GET', '/api/batches/b-inc/accounting', { service: true });
+  assert.equal(books.body.incidents.length, 1);
+  assert.equal(books.body.reconciled, false);
+  const path = `/api/batches/b-inc/incidents/${encodeURIComponent(id)}/resolve`;
+  assert.equal((await call('POST', path, { party: PAYER, body: { resolution: 'checked' } })).status, 403);
+  assert.equal((await call('POST', path, { service: true, body: {} })).status, 400);
+  const resolved = await call('POST', path, { service: true, body: { resolution: 'Recipient confirmed the extra payment; payer settled off-ledger' } });
+  assert.equal(resolved.status, 200, JSON.stringify(resolved.body));
+  assert.ok(resolved.body.resolvedAt);
+  assert.equal((await call('GET', '/api/batches/incidents', { service: true })).body.some((incident) => incident.id === id), false);
+  assert.equal((await call('GET', '/api/batches/b-inc/accounting', { service: true })).body.incidents.length, 0);
+});
+
+test('a prepared payment still blocks amount changes after a restart until its outcome is known', async () => {
+  seedMember('bp-1', 'b-pend', 'r1', ALICE, '5', { periods: 3, settled: 1 });
+  seedMember('bp-2', 'b-pend', 'r2', BOB, '7', { periods: 3, settled: 1 });
+  seedBatchAllocation('b-pend-head', 'b-pend', PAYER, { reserved: '24' });
+  const prepared = await call('POST', '/api/batches/b-pend/prepare-settlement', { service: true, body: {} });
+  assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
+  await restartProxy();
+  const [aliceCid] = memberOf('b-pend.r1');
+  const busy = await call('POST', `/api/distributions/${aliceCid}/change-amount`, { party: PAYER, body: { amountPerPeriod: '4' } });
+  assert.equal(busy.status, 409);
+  assert.equal(busy.body.reason, 'settlement_in_progress');
+  const rejected = (body, opts = { service: true }) => call('POST', '/api/batches/b-pend/settlement-rejected', { ...opts, body });
+  assert.equal((await rejected({ allocationCid: 'b-pend-head' }, { party: PAYER })).status, 403);
+  assert.deepEqual((await rejected({ allocationCid: 'other' })).body, { cleared: false });
+  assert.deepEqual((await rejected({ allocationCid: 'b-pend-head' })).body, { cleared: true });
+  const changed = await call('POST', `/api/distributions/${aliceCid}/change-amount`, { party: PAYER, body: { amountPerPeriod: '4' } });
+  assert.equal(changed.status, 200, JSON.stringify(changed.body));
+});
+
+test('amount changes can be turned off for a deployment', async () => {
+  seedMember('bd-1', 'b-off', 'r1', ALICE, '5', { periods: 3, settled: 1 });
+  seedBatchAllocation('b-off-head', 'b-off', PAYER, { reserved: '10' });
+  proxyEnv.PROXY_BATCH_AMOUNT_CHANGES = 'disabled';
+  await restartProxy();
+  try {
+    const res = await call('POST', `/api/distributions/${memberOf('b-off.r1')[0]}/change-amount`, { party: PAYER, body: { amountPerPeriod: '4' } });
+    assert.equal(res.status, 409);
+    assert.equal(res.body.reason, 'amount_changes_disabled');
+  } finally {
+    delete proxyEnv.PROXY_BATCH_AMOUNT_CHANGES;
+    await restartProxy();
+  }
 });

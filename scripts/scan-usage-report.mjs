@@ -583,20 +583,31 @@ export function evaluateScheduledSettlements(stream, legId, window, { graceMs = 
     const k = intOf(ev.sequence);
     if (ev.type === 'settled' && k !== undefined && !settledBySequence.has(k)) settledBySequence.set(k, ev);
   }
-  const seq = { onTime: [], late: [], missing: [], uncorroborated: [], pending: [] };
+  const seq = { onTime: [], late: [], missing: [], uncorroborated: [], pending: [], recordedLate: [] };
+  const paymentTimes = [];
   for (const { k, dueMs } of due) {
     const settled = settledBySequence.get(k);
     if (!settled) {
       (coverageToMs >= dueMs + graceMs ? seq.missing : seq.pending).push(k);
       continue;
     }
-    (toMs(settled.at) <= dueMs + graceMs ? seq.onTime : seq.late).push(k);
     const row = settled.settlementId ? scanByUpdateId.get(settled.settlementId) : undefined;
     const corroborated = row?.kind === 'settle_batch'
       && (row.legs ?? []).some((l) => l.legId === legId
         && (l.streamId ?? row.streamId) === stream.streamId
         && (l.sequence ?? sequenceOf(row)) === k);
     if (!corroborated) seq.uncorroborated.push(k);
+    const paidMs = corroborated ? toMs(row.recordTime) : toMs(settled.settledAt ?? settled.at);
+    const source = corroborated ? 'scan_settlement' : settled.settledAt ? 'recorded_settled_at' : 'recorded_at';
+    (Number.isFinite(paidMs) && paidMs <= dueMs + graceMs ? seq.onTime : seq.late).push(k);
+    const recordedMs = toMs(settled.at);
+    if (Number.isFinite(recordedMs) && recordedMs > dueMs + graceMs) seq.recordedLate.push(k);
+    paymentTimes.push({
+      sequence: k,
+      paidAt: Number.isFinite(paidMs) ? new Date(paidMs).toISOString() : null,
+      paidAtSource: source,
+      recordedAt: settled.at ?? null,
+    });
   }
   const reasons = [
     ...(due.length ? [] : ['no_due_settlements_in_window']),
@@ -612,6 +623,7 @@ export function evaluateScheduledSettlements(stream, legId, window, { graceMs = 
     uncorroborated: seq.uncorroborated.length, pending: seq.pending.length,
     dueSequences: due.map((d) => d.k), lateSequences: seq.late, missingSequences: seq.missing,
     uncorroboratedSequences: seq.uncorroborated, pendingSequences: seq.pending,
+    recordedLateSequences: seq.recordedLate, paymentTimes,
   };
 }
 
@@ -1371,7 +1383,7 @@ async function main() {
       eligibility: 'per leg: relationship excluded when payer or receiver is an excluded party, or payer == receiver',
       featuredApps: 'only relationships whose payer party is registered under an INTEGRATORS app with featuredApp: true count toward the targets',
       payments: `only ${Object.keys(EVENT_KINDS).filter(countsAsPayment).join(', ')} count as payments; funding, authorization and pending events are reported per kind`,
-      qualification: 'A: one active interval (lifecycle, clamped to the scheduled start, scheduled end and funding deadline) covers the whole window; B: every due settlement in the window settled by due + grace and corroborated by a Scan SettleBatch; a relationship with an unresolved settlement conflict never qualifies',
+      qualification: 'A: one active interval (lifecycle, clamped to the scheduled start, scheduled end and funding deadline) covers the whole window; B: every due settlement in the window settled by due + grace (timed by the Scan-corroborated settlement transaction, not by when it was recorded) and corroborated by a Scan SettleBatch; a relationship with an unresolved settlement conflict never qualifies',
       config: lifecycleReport.config,
     },
     networkTransactionsScanned: state.scanned,

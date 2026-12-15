@@ -310,3 +310,67 @@ export function nextLegId(members: ReadonlyArray<Pick<DistributionRecordView, 'l
   while (used.has(`${base}-${revision}`)) revision += 1;
   return `${base}-${revision}`;
 }
+
+const LOCKED_AMULET_TEMPLATE_SUFFIX = ':Splice.Amulet:LockedAmulet';
+
+export interface FundingStep {
+  readonly kind: 'settlement' | 'release' | 'unknown';
+  readonly updateId: string;
+  readonly at: string | undefined;
+  readonly paid: Decimal;
+  readonly paidByStream: ReadonlyMap<string, Decimal>;
+  readonly returned: Decimal;
+  readonly carried: Decimal;
+  readonly next: string | undefined;
+  readonly problems: ReadonlyArray<string>;
+}
+
+export function traceFundingStep(update: unknown, headCid: string, batchId: string, payer: string): FundingStep {
+  const transaction = transactionOf(update) ?? {};
+  const updateId = String(transaction.updateId ?? '');
+  const at = transaction.effectiveAt ?? transaction.recordTime ?? undefined;
+  const events: any[] = Array.isArray(transaction.events) ? transaction.events : [];
+  const created = events.map((event) => event?.CreatedEvent).filter(Boolean);
+  const exercised = events.map((event) => event?.ExercisedEvent).filter(Boolean);
+  const sum = (values: ReadonlyArray<unknown>) => values.reduce<Decimal>((total, value) => total.plus(String(value ?? 0)), new Decimal(0));
+  const amulets = created.filter((event) => String(event.templateId ?? '').endsWith(AMULET_TEMPLATE_SUFFIX));
+  const locked = created.filter((event) => String(event.templateId ?? '').endsWith(LOCKED_AMULET_TEMPLATE_SUFFIX));
+  const returned = sum(amulets.filter((event) => event.createArgument?.owner === payer).map((event) => event.createArgument?.amount?.initialAmount));
+  const delivered = sum(amulets.filter((event) => event.createArgument?.owner !== payer).map((event) => event.createArgument?.amount?.initialAmount));
+  const carried = sum(
+    locked.filter((event) => event.createArgument?.amulet?.owner === payer).map((event) => event.createArgument?.amulet?.amount?.initialAmount),
+  );
+  const problems: string[] = [];
+  const settles = groupSettles(transaction, batchId).filter(
+    (event) => event.choiceArgument?.allocations?.[0]?.allocationCid === headCid,
+  );
+  if (settles.length === 1) {
+    const argument = settles[0].choiceArgument ?? {};
+    const legs: any[] = Array.isArray(argument.transferLegs) ? argument.transferLegs : [];
+    const paidByStream = new Map<string, Decimal>();
+    for (const leg of legs) {
+      const streamId = String(leg?.meta?.values?.[MEMBER_STREAM_META] ?? '');
+      paidByStream.set(streamId, (paidByStream.get(streamId) ?? new Decimal(0)).plus(String(leg?.amount ?? 0)));
+    }
+    const paid = sum(legs.map((leg) => leg?.amount));
+    if (!delivered.eq(paid)) problems.push(`delivery_mismatch: ${updateId} delivered ${delivered.toFixed()} for ${paid.toFixed()} in legs`);
+    const next = settles[0].exerciseResult?.allocationSettleResults?.[0]?.output?.value?.nextIterationAllocationCid;
+    return {
+      kind: 'settlement',
+      updateId,
+      at,
+      paid,
+      paidByStream,
+      returned,
+      carried,
+      next: typeof next === 'string' && next ? next : undefined,
+      problems,
+    };
+  }
+  const consumed = exercised.some((event) => event.contractId === headCid && event.consuming === true);
+  if (!consumed) {
+    return { kind: 'unknown', updateId, at, paid: new Decimal(0), paidByStream: new Map(), returned, carried, next: undefined, problems };
+  }
+  if (delivered.gt(0)) problems.push(`unexpected_delivery: ${updateId} released funds and delivered ${delivered.toFixed()}`);
+  return { kind: 'release', updateId, at, paid: new Decimal(0), paidByStream: new Map(), returned, carried, next: undefined, problems };
+}

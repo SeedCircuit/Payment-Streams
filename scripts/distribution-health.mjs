@@ -27,8 +27,15 @@ function hasRunway(record) {
   return Number(record.totalFunded ?? 0) > Number(record.totalGrossSettled ?? 0);
 }
 
-export function evaluateHealth({ records, heartbeat, now, options }) {
+export function evaluateHealth({ records, heartbeat, now, options, incidents = [] }) {
   const alerts = [];
+  for (const incident of incidents) {
+    alerts.push({
+      check: 'reconciliation_incident',
+      streamId: incident.batchId,
+      detail: `${incident.kind} in ${incident.updateId} (${(incident.streamIds ?? []).join(', ')}) open since ${incident.openedAt}`,
+    });
+  }
   const nowMs = now.getTime();
   if (!heartbeat) {
     alerts.push({ check: 'operator_heartbeat', detail: 'no heartbeat has been written' });
@@ -148,6 +155,14 @@ async function main() {
   } catch (err) {
     alerts.push({ check: 'proxy', detail: `distributions could not be read: ${err.message}` });
   }
+  let incidents = [];
+  try {
+    const res = await fetch(`${proxy}/api/batches/incidents`, { headers: { Authorization: `Bearer ${token}` } });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    incidents = await res.json();
+  } catch (err) {
+    alerts.push({ check: 'proxy', detail: `incidents could not be read: ${err.message}` });
+  }
   let traffic;
   const trafficUrl = env('TRAFFIC_STATUS_URL');
   if (trafficUrl) {
@@ -161,6 +176,7 @@ async function main() {
   alerts.push(
     ...evaluateHealth({
       records,
+      incidents,
       heartbeat: readJson(heartbeatFile),
       now,
       options: {

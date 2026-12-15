@@ -16,13 +16,40 @@ interface StoreShape {
   names: Record<string, string>;
   replacements: Record<string, string>;
   holds: Record<string, true>;
+  settlements: Record<string, PendingSettlement>;
+  incidents: Record<string, BatchIncident>;
   creates: Array<{ payer: string; at: number; streamId: string }>;
+}
+
+export interface PendingSettlement {
+  readonly headCid: string;
+  readonly preparedAt: string;
+}
+
+export interface BatchIncident {
+  readonly id: string;
+  readonly batchId: string;
+  readonly kind: string;
+  readonly updateId: string;
+  readonly streamIds: ReadonlyArray<string>;
+  readonly detail: string;
+  readonly openedAt: string;
+  readonly resolvedAt?: string;
+  readonly resolution?: string;
 }
 
 const CREATE_HISTORY_MS = 24 * 60 * 60 * 1000;
 
 export class DistributionStore {
-  private state: StoreShape = { activatedAt: {}, names: {}, replacements: {}, holds: {}, creates: [] };
+  private state: StoreShape = {
+    activatedAt: {},
+    names: {},
+    replacements: {},
+    holds: {},
+    settlements: {},
+    incidents: {},
+    creates: [],
+  };
 
   constructor(private readonly file: string | undefined) {
     if (file) acquireStateLock(file);
@@ -33,6 +60,8 @@ export class DistributionStore {
         names: parsed.names ?? {},
         replacements: parsed.replacements ?? {},
         holds: parsed.holds ?? {},
+        settlements: parsed.settlements ?? {},
+        incidents: parsed.incidents ?? {},
         creates: Array.isArray(parsed.creates) ? parsed.creates : [],
       };
     }
@@ -88,6 +117,49 @@ export class DistributionStore {
       }
     }
     if (changed) this.persist();
+  }
+
+  pendingSettlement(batchId: string): PendingSettlement | undefined {
+    return this.state.settlements[batchId];
+  }
+
+  setPendingSettlement(batchId: string, headCid: string, at: Date): void {
+    this.state.settlements[batchId] = { headCid, preparedAt: at.toISOString() };
+    this.persist();
+  }
+
+  clearPendingSettlement(batchId: string, headCid?: string): void {
+    const pending = this.state.settlements[batchId];
+    if (!pending || (headCid !== undefined && pending.headCid !== headCid)) return;
+    delete this.state.settlements[batchId];
+    this.persist();
+  }
+
+  openIncident(incident: Omit<BatchIncident, 'openedAt'>, at: Date): BatchIncident {
+    const existing = this.state.incidents[incident.id];
+    if (existing) return existing;
+    const opened = { ...incident, openedAt: at.toISOString() };
+    this.state.incidents[incident.id] = opened;
+    this.persist();
+    return opened;
+  }
+
+  incidents(filter: { batchId?: string; open?: boolean } = {}): BatchIncident[] {
+    return Object.values(this.state.incidents).filter(
+      (incident) =>
+        (filter.batchId === undefined || incident.batchId === filter.batchId) &&
+        (filter.open === undefined || filter.open === !incident.resolvedAt),
+    );
+  }
+
+  resolveIncident(id: string, resolution: string, at: Date): BatchIncident | undefined {
+    const incident = this.state.incidents[id];
+    if (!incident) return undefined;
+    if (incident.resolvedAt) return incident;
+    const resolved = { ...incident, resolvedAt: at.toISOString(), resolution };
+    this.state.incidents[id] = resolved;
+    this.persist();
+    return resolved;
   }
 
   recordCreate(payer: string, streamId: string, at: Date): void {

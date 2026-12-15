@@ -431,7 +431,7 @@ async function batchRecords(batchId) {
   return (await records()).filter((rec) => batchOf(rec) === batchId);
 }
 
-async function tickBatch(batchId, members, live) {
+async function tickBatch(batchId, members, live, problems) {
   if (members.every(memberFinished) && !live.some((a) => a.batchId === batchId)) return 'idle';
   const reconciled = await proxy('POST', `/api/batches/${batchId}/reconcile`, {}, SERVICE_TOKEN);
   if (reconciled.status !== 200) {
@@ -439,9 +439,13 @@ async function tickBatch(batchId, members, live) {
     return 'reconcile_blocked';
   }
   const state = reconciled.json.state;
+  for (const incident of reconciled.json.incidents ?? []) problems.push({ streamId: batchId, problem: `open_incident ${incident}` });
   for (const streamId of reconciled.json.recorded ?? []) log(`${streamId}: recovered a committed payment`);
   for (const streamId of reconciled.json.activated ?? []) log(`${streamId}: authorization was recorded earlier; payments active`);
   for (const streamId of reconciled.json.repaused ?? []) log(`${streamId}: paused again after recording a payment`);
+  if (reconciled.json.incidents?.length) {
+    log(`${batchId}: open incident(s) ${reconciled.json.incidents.join(', ')}; needs inspection`);
+  }
   if (reconciled.json.reserveShortfall) {
     log(`${batchId}: reserve is ${reconciled.json.reserveShortfall} below what recipients are owed`);
     return 'reserve_shortfall';
@@ -498,7 +502,13 @@ async function tickBatch(batchId, members, live) {
     .update(payments.map((p) => `${p.streamId}:${p.sequence}`).join('|'))
     .digest('hex')
     .slice(0, 32);
-  const updateId = await submit(OPERATOR, prepared.json, `${batchId}-settle-${key}`);
+  let updateId;
+  try {
+    updateId = await submit(OPERATOR, prepared.json, `${batchId}-settle-${key}`);
+  } catch (err) {
+    await proxy('POST', `/api/batches/${batchId}/settlement-rejected`, { allocationCid: prepared.json.allocationCid }, SERVICE_TOKEN).catch(() => undefined);
+    throw err;
+  }
   log(`${batchId}: paid ${payments.map((p) => `${p.legId}#${p.sequence}`).join(', ')} (update ${updateId})`);
   if (CRASH_AFTER_SUBMIT) {
     log(`${batchId}: exiting before record-settlement (--crash-after-submit)`);
@@ -537,7 +547,7 @@ async function tick(only) {
   }
   for (const [batchId, members] of batches) {
     try {
-      const reason = await tickBatch(batchId, members, live);
+      const reason = await tickBatch(batchId, members, live, problems);
       if (['reconcile_blocked', 'reserve_shortfall', 'unrecordable_payment'].includes(reason)) {
         problems.push({ streamId: batchId, problem: reason });
       } else if (!QUIET_SETTLE_REASONS.has(reason) && !['idle', 'released', 'awaiting_funding', 'settlement_in_progress'].includes(reason)) {

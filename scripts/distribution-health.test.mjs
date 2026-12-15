@@ -104,3 +104,14 @@ test('a failed webhook delivery is retried on the next run', () => {
   assert.equal(sent.failedAttempts, undefined);
   assert.equal(alertsToSend(alerts, sent, new Date(later.getTime() + 60_000), 3600).send, false);
 });
+
+test('an open reconciliation incident is an alert until it is resolved', () => {
+  const alerts = evaluateHealth({
+    records: [],
+    heartbeat: fresh,
+    now: NOW,
+    options,
+    incidents: [{ id: 'b1:u1:unrecordable_payment', batchId: 'b1', kind: 'unrecordable_payment', updateId: 'u1', streamIds: ['b1.r1'], openedAt: '2026-01-01T00:00:00.000Z' }],
+  });
+  assert.deepEqual(alerts.map((alert) => [alert.check, alert.streamId]), [['reconciliation_incident', 'b1']]);
+});

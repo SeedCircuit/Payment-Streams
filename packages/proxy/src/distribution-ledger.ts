@@ -142,6 +142,18 @@ export async function contractFate(operator: string, contractId: string): Promis
   return events?.created ? { kind: 'live' } : { kind: 'unknown' };
 }
 
+export async function contractCreateArgument(operator: string, contractId: string): Promise<any | undefined> {
+  try {
+    const events = await jsonLedger('POST', '/v2/events/events-by-contract-id', {
+      contractId,
+      eventFormat: wildcardFormat(operator),
+    });
+    return events?.created?.createdEvent?.createArgument ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function updateByOffset(operator: string, offset: number | string): Promise<unknown> {
   return jsonLedger('POST', '/v2/updates/update-by-offset', {
     offset,
