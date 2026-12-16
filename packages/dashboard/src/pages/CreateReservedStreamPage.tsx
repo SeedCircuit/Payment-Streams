@@ -7,7 +7,11 @@ import { displayName, fmtAmount, instrumentLabel } from '../lib/format.js';
 import { PageHeader } from '../components/common/index.js';
 import { PaymentMethodSwitch } from '../components/streams/PaymentMethodSwitch.js';
 import { LaneSwitch } from '../components/streams/LaneSwitch.js';
-import { BATCH_LIMITS, validateBatchStream, type PeriodUnit } from '../lib/schemas/createBatchStream.js';
+import {
+  BATCH_LIMITS,
+  validateBatchStream,
+  type PeriodUnit,
+} from '../lib/schemas/createBatchStream.js';
 import { formatSpan } from '../lib/distributionSchedule.js';
 import { formatWhen, toLocalDateTimeInput } from '../components/distributions/shared.js';
 
@@ -31,6 +35,12 @@ const eyebrowStyle: CSSProperties = {
   color: 'var(--fg-4)',
 };
 
+const NEXT_STEPS = [
+  'You reserve the total from your wallet. It stays in your wallet, locked for these payments.',
+  'You send the recipient a link. They authorize receipt once with their wallet.',
+  'Each payment goes out on schedule. Pause or stop at any time; anything not yet paid comes back to you.',
+];
+
 function defaultStart(): string {
   const start = new Date(Date.now() + 10 * 60_000);
   start.setSeconds(0, 0);
@@ -46,7 +56,8 @@ export function CreateReservedStreamPage() {
   const location = useLocation();
   const [query] = useSearchParams();
   const [recipient, setRecipient] = useState(
-    () => (location.state as { recipient?: string } | null)?.recipient ?? query.get('recipient') ?? '',
+    () =>
+      (location.state as { recipient?: string } | null)?.recipient ?? query.get('recipient') ?? '',
   );
   const [amount, setAmount] = useState('');
   const [assetKey, setAssetKey] = useState('');
@@ -80,7 +91,11 @@ export function CreateReservedStreamPage() {
     setSubmitted(true);
     if (!validation.ok) return;
     try {
-      const result = await create.mutateAsync({ ...validation.request, idempotencyKey, kind: 'stream' });
+      const result = await create.mutateAsync({
+        ...validation.request,
+        idempotencyKey,
+        kind: 'stream',
+      });
       navigate(`/reserved/${encodeURIComponent(result.batchId ?? result.streamId)}?fund=1`);
     } catch {
       return;
@@ -96,7 +111,10 @@ export function CreateReservedStreamPage() {
       />
       <PaymentMethodSwitch method="reserved" />
 
-      <form onSubmit={submit} style={{ display: 'flex', flexWrap: 'wrap', gap: 18, alignItems: 'flex-start' }}>
+      <form
+        onSubmit={submit}
+        style={{ display: 'flex', flexWrap: 'wrap', gap: 18, alignItems: 'flex-start' }}
+      >
         <div style={{ display: 'grid', gap: 18, flex: '1 1 480px', minWidth: 0 }}>
           <section className="card" style={{ padding: 20, display: 'grid', gap: 14 }}>
             <div style={eyebrowStyle}>Recipient and amount</div>
@@ -110,9 +128,17 @@ export function CreateReservedStreamPage() {
                 autoComplete="off"
                 spellCheck={false}
               />
-              {showError('recipients.0.party') && <FieldError text={showError('recipients.0.party')!} />}
+              {showError('recipients.0.party') && (
+                <FieldError text={showError('recipients.0.party')!} />
+              )}
             </label>
-            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(120px, 180px)', gap: 12 }}>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'minmax(0, 1fr) minmax(120px, 180px)',
+                gap: 12,
+              }}
+            >
               <label style={labelStyle}>
                 Amount per payment
                 <input
@@ -122,11 +148,17 @@ export function CreateReservedStreamPage() {
                   value={amount}
                   onChange={(event) => setAmount(event.target.value)}
                 />
-                {showError('recipients.0.amount') && <FieldError text={showError('recipients.0.amount')!} />}
+                {showError('recipients.0.amount') && (
+                  <FieldError text={showError('recipients.0.amount')!} />
+                )}
               </label>
               <label style={labelStyle}>
                 Asset
-                <select style={inputStyle} value={asset?.key ?? ''} onChange={(event) => setAssetKey(event.target.value)}>
+                <select
+                  style={inputStyle}
+                  value={asset?.key ?? ''}
+                  onChange={(event) => setAssetKey(event.target.value)}
+                >
                   {assetList.map((option) => (
                     <option key={option.key} value={option.key}>
                       {option.displayName}
@@ -138,7 +170,8 @@ export function CreateReservedStreamPage() {
             </div>
             <label style={labelStyle}>
               <span>
-                Label <span style={{ color: 'var(--fg-4)' }}>(optional, shown to the recipient)</span>
+                Label{' '}
+                <span style={{ color: 'var(--fg-4)' }}>(optional, shown to the recipient)</span>
               </span>
               <input
                 style={inputStyle}
@@ -153,32 +186,56 @@ export function CreateReservedStreamPage() {
 
           <section className="card" style={{ padding: 20, display: 'grid', gap: 14 }}>
             <div style={eyebrowStyle}>Schedule</div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))', gap: 12, alignItems: 'end' }}>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+                gap: 12,
+                alignItems: 'end',
+              }}
+            >
               <label style={labelStyle}>
                 Pay every
-                <input style={inputStyle} inputMode="numeric" value={every} onChange={(event) => setEvery(event.target.value)} />
+                <span
+                  style={{ display: 'grid', gridTemplateColumns: 'minmax(56px, 80px) 1fr', gap: 8 }}
+                >
+                  <input
+                    style={inputStyle}
+                    inputMode="numeric"
+                    aria-label="Number of periods between payments"
+                    value={every}
+                    onChange={(event) => setEvery(event.target.value)}
+                  />
+                  <select
+                    style={inputStyle}
+                    aria-label="Period unit"
+                    value={unit}
+                    onChange={(event) => setUnit(event.target.value as PeriodUnit)}
+                  >
+                    <option value="minutes">minutes</option>
+                    <option value="hours">hours</option>
+                    <option value="days">days</option>
+                    <option value="weeks">weeks</option>
+                  </select>
+                </span>
               </label>
               <label style={labelStyle}>
-                <span aria-hidden="true">&nbsp;</span>
-                <select
+                Number of payments
+                <input
                   style={inputStyle}
-                  aria-label="Period unit"
-                  value={unit}
-                  onChange={(event) => setUnit(event.target.value as PeriodUnit)}
-                >
-                  <option value="minutes">minutes</option>
-                  <option value="hours">hours</option>
-                  <option value="days">days</option>
-                  <option value="weeks">weeks</option>
-                </select>
+                  inputMode="numeric"
+                  value={periods}
+                  onChange={(event) => setPeriods(event.target.value)}
+                />
               </label>
               <label style={labelStyle}>
                 Starts
-                <input style={inputStyle} type="datetime-local" value={start} onChange={(event) => setStart(event.target.value)} />
-              </label>
-              <label style={labelStyle}>
-                Payments
-                <input style={inputStyle} inputMode="numeric" value={periods} onChange={(event) => setPeriods(event.target.value)} />
+                <input
+                  style={inputStyle}
+                  type="datetime-local"
+                  value={start}
+                  onChange={(event) => setStart(event.target.value)}
+                />
               </label>
             </div>
             {(showError('period') || showError('start') || showError('periods')) && (
@@ -189,14 +246,24 @@ export function CreateReservedStreamPage() {
               </div>
             )}
             <p style={{ margin: 0, fontSize: 11.5, color: 'var(--fg-4)' }}>
-              Each payment is made at the end of its period, so the first one arrives one period after the start.
+              Each payment is made at the end of its period, so the first one arrives one period
+              after the start.
             </p>
           </section>
         </div>
 
         <aside
           className="card"
-          style={{ padding: 20, display: 'grid', gap: 14, position: 'sticky', top: 20, flex: '1 1 260px', maxWidth: 380, minWidth: 0 }}
+          style={{
+            padding: 20,
+            display: 'grid',
+            gap: 14,
+            position: 'sticky',
+            top: 20,
+            flex: '1 1 260px',
+            maxWidth: 380,
+            minWidth: 0,
+          }}
         >
           <div style={eyebrowStyle}>Review</div>
           {validation.ok ? (
@@ -213,8 +280,14 @@ export function CreateReservedStreamPage() {
                 value={`${fmtAmount(validation.summary.perPeriod.toFixed())} ${unitLabel}`}
               />
               <SummaryRow label="Payments" value={String(validation.summary.periods)} />
-              <SummaryRow label="First payment" value={formatWhen(validation.summary.firstPaymentAt)} />
-              <SummaryRow label="Last payment" value={formatWhen(validation.summary.lastPaymentAt)} />
+              <SummaryRow
+                label="First payment"
+                value={formatWhen(validation.summary.firstPaymentAt)}
+              />
+              <SummaryRow
+                label="Last payment"
+                value={formatWhen(validation.summary.lastPaymentAt)}
+              />
               <SummaryRow
                 label="Runs for"
                 value={formatSpan(validation.summary.periodSeconds * validation.summary.periods)}
@@ -227,12 +300,42 @@ export function CreateReservedStreamPage() {
           )}
           <div style={{ borderTop: '1px solid var(--line)', paddingTop: 12 }}>
             <div style={{ ...eyebrowStyle, marginBottom: 8 }}>What happens next</div>
-            <ol style={{ margin: 0, paddingLeft: 18, fontSize: 11.5, lineHeight: 1.6, color: 'var(--fg-3)', display: 'grid', gap: 4 }}>
-              <li>You reserve the total from your wallet. It stays in your wallet, locked for these payments.</li>
-              <li>You send the recipient a link. They authorize receipt once with their wallet.</li>
-              <li>
-                Each payment goes out on schedule. Pause or stop at any time; anything not yet paid comes back to you.
-              </li>
+            <ol
+              style={{
+                margin: 0,
+                padding: 0,
+                listStyle: 'none',
+                fontSize: 11.5,
+                lineHeight: 1.55,
+                color: 'var(--fg-3)',
+                display: 'grid',
+                gap: 8,
+              }}
+            >
+              {NEXT_STEPS.map((step, index) => (
+                <li
+                  key={index}
+                  style={{ display: 'grid', gridTemplateColumns: '18px 1fr', gap: 8 }}
+                >
+                  <span
+                    aria-hidden="true"
+                    className="mono"
+                    style={{
+                      width: 18,
+                      height: 18,
+                      borderRadius: 999,
+                      background: 'var(--card-2)',
+                      color: 'var(--fg-2)',
+                      fontSize: 10,
+                      display: 'grid',
+                      placeItems: 'center',
+                    }}
+                  >
+                    {index + 1}
+                  </span>
+                  <span>{step}</span>
+                </li>
+              ))}
             </ol>
           </div>
           {create.isError && <FieldError text={(create.error as Error).message} />}
@@ -255,7 +358,12 @@ function SummaryRow({ label, value }: { readonly label: string; readonly value: 
       <span
         className="mono"
         title={value}
-        style={{ color: 'var(--fg)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+        style={{
+          color: 'var(--fg)',
+          whiteSpace: 'nowrap',
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+        }}
       >
         {value}
       </span>

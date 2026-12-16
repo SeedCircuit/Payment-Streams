@@ -16,7 +16,8 @@ const OPTIONS: ReadonlyArray<{
     id: 'reserved',
     route: '/reserved/new',
     title: 'Reserve and pay automatically',
-    detail: 'Reserve the total in your wallet once. Each payment goes out on schedule with no approvals.',
+    detail:
+      'Reserve the total in your wallet once. Each payment goes out on schedule with no approvals.',
     Icon: ShieldCheck,
   },
   {
@@ -53,7 +54,12 @@ export function PaymentMethodSwitch({ method }: { readonly method: PaymentMethod
     <div
       role="radiogroup"
       aria-label="How payments are made"
-      style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 10, marginBottom: 18 }}
+      style={{
+        display: 'grid',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
+        gap: 10,
+        marginBottom: 18,
+      }}
     >
       {OPTIONS.map(({ id, route, title, detail, Icon }) => {
         const selected = id === method;
@@ -66,9 +72,21 @@ export function PaymentMethodSwitch({ method }: { readonly method: PaymentMethod
             onClick={() => !selected && navigate(route)}
             style={optionStyle(selected)}
           >
-            <Icon size={16} style={{ marginTop: 1, color: selected ? 'var(--accent)' : 'var(--fg-4)' }} />
+            <Icon
+              size={16}
+              style={{ marginTop: 1, color: selected ? 'var(--accent)' : 'var(--fg-4)' }}
+            />
             <span style={{ display: 'grid', gap: 3 }}>
-              <span style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: 'var(--fg)', fontWeight: 500 }}>
+              <span
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  fontSize: 13,
+                  color: 'var(--fg)',
+                  fontWeight: 500,
+                }}
+              >
                 {title}
                 {id === 'reserved' && (
                   <span className="badge accent" style={{ fontSize: 10 }}>
@@ -76,7 +94,9 @@ export function PaymentMethodSwitch({ method }: { readonly method: PaymentMethod
                   </span>
                 )}
               </span>
-              <span style={{ fontSize: 11.5, lineHeight: 1.5, color: 'var(--fg-3)' }}>{detail}</span>
+              <span style={{ fontSize: 11.5, lineHeight: 1.5, color: 'var(--fg-3)' }}>
+                {detail}
+              </span>
             </span>
           </button>
         );

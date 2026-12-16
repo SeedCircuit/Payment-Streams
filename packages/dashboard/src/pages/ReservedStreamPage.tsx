@@ -19,7 +19,9 @@ export function ReservedStreamPage() {
   const [message, setMessage] = useState<{ recordId: string; text: string } | null>(null);
 
   const members = (distributions.data ?? []).filter((record) => record.batchId === batchId);
-  const isPayer = members.some((record) => record.payerAccount.owner === party && record.viewerRole !== 'recipient');
+  const isPayer = members.some(
+    (record) => record.payerAccount.owner === party && record.viewerRole !== 'recipient',
+  );
 
   useEffect(() => {
     if (params.get('fund') !== '1' || members.length === 0) return;
@@ -33,7 +35,11 @@ export function ReservedStreamPage() {
     if (!party) return;
     setMessage(null);
     try {
-      const result = await authorize.mutateAsync({ record, receiverParty: party, receiverAccount: account });
+      const result = await authorize.mutateAsync({
+        record,
+        receiverParty: party,
+        receiverAccount: account,
+      });
       setMessage({
         recordId: record.contractId,
         text:
@@ -48,13 +54,22 @@ export function ReservedStreamPage() {
 
   return (
     <div style={{ paddingTop: 28, maxWidth: 860 }}>
-      <button className="btn btn-ghost" style={{ marginBottom: 10 }} onClick={() => navigate('/streams')} type="button">
+      <button
+        className="btn btn-ghost"
+        style={{ marginBottom: 10 }}
+        onClick={() => navigate('/streams')}
+        type="button"
+      >
         <ArrowLeft size={14} /> Streams
       </button>
       <PageHeader title="Stream" />
       {distributions.isPending && <Skeleton.Row count={1} height={280} />}
       {distributions.isError && (
-        <ErrorState error={distributions.error} title="Could not load this stream" onRetry={() => distributions.refetch()} />
+        <ErrorState
+          error={distributions.error}
+          title="Could not load this stream"
+          onRetry={() => distributions.refetch()}
+        />
       )}
       {!distributions.isPending && !distributions.isError && members.length === 0 && (
         <div className="card" style={{ padding: 24, fontSize: 13, color: 'var(--fg-2)' }}>

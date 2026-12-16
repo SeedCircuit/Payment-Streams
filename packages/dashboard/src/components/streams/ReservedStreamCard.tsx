@@ -2,7 +2,12 @@ import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import Decimal from 'decimal.js';
 import { Check, Copy, Pause, Play, WalletCards, XCircle } from 'lucide-react';
 import type { DistributionRecord } from '../../api/client.js';
-import { useCancelBatch, useFundBatch, usePauseDistribution, useResumeDistribution } from '../../hooks/useDistributions.js';
+import {
+  useCancelBatch,
+  useFundBatch,
+  usePauseDistribution,
+  useResumeDistribution,
+} from '../../hooks/useDistributions.js';
 import { useAssets } from '../../hooks/useAssets.js';
 import { displayName, instrumentLabel } from '../../lib/format.js';
 import {
@@ -203,7 +208,14 @@ export function ReservedStreamCard({
 
       {scheduled > 0 && (
         <div style={{ display: 'grid', gap: 6 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--fg-3)' }}>
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              fontSize: 12,
+              color: 'var(--fg-3)',
+            }}
+          >
             <span>
               Paid {record.settlementCount} of {scheduled} payments
             </span>
@@ -216,17 +228,32 @@ export function ReservedStreamCard({
             aria-valuemin={0}
             aria-valuemax={scheduled}
             aria-valuenow={record.settlementCount}
-            style={{ height: 6, borderRadius: 999, background: 'var(--card-2)', overflow: 'hidden' }}
+            style={{
+              height: 6,
+              borderRadius: 999,
+              background: 'var(--card-2)',
+              overflow: 'hidden',
+            }}
           >
-            <div style={{ width: `${progress * 100}%`, height: '100%', background: 'var(--accent)', transition: 'width 300ms ease' }} />
+            <div
+              style={{
+                width: `${progress * 100}%`,
+                height: '100%',
+                background: 'var(--accent)',
+                transition: 'width 300ms ease',
+              }}
+            />
           </div>
         </div>
       )}
 
       {status === 'NeedsFunding' && (
-        <NextStep title={`Reserve ${trim(amount.times(defaultPeriodsToFund(record)))} ${unit} to start`}>
+        <NextStep
+          title={`Reserve ${trim(amount.times(defaultPeriodsToFund(record)))} ${unit} to start`}
+        >
           <span>
-            The funds stay in your wallet, locked for this stream. Nothing is paid until the recipient authorizes receipt.
+            The funds stay in your wallet, locked for this stream. Nothing is paid until the
+            recipient authorizes receipt.
           </span>
           <div>
             <button className="btn btn-primary" onClick={openFunding}>
@@ -239,8 +266,8 @@ export function ReservedStreamCard({
       {status === 'AwaitingRecipients' && (
         <NextStep title="Send the recipient their link">
           <span>
-            They open it with their wallet and authorize receipt once. Payments start as soon as they do; any
-            payments already due are made straight away.
+            They open it with their wallet and authorize receipt once. Payments start as soon as
+            they do; any payments already due are made straight away.
           </span>
           <div style={{ display: 'flex', gap: 8 }}>
             <input
@@ -250,14 +277,19 @@ export function ReservedStreamCard({
               aria-label="Recipient link"
               onFocus={(event) => event.currentTarget.select()}
             />
-            <button className="btn btn-secondary" onClick={() => void copyLink()} style={{ whiteSpace: 'nowrap' }}>
+            <button
+              className="btn btn-secondary"
+              onClick={() => void copyLink()}
+              style={{ whiteSpace: 'nowrap' }}
+            >
               {copied ? <Check size={14} /> : <Copy size={14} />}
               {copied ? 'Copied' : 'Copy link'}
             </button>
           </div>
           {record.currentSettlementDeadline && (
             <span style={{ fontSize: 11.5, color: 'var(--fg-3)' }}>
-              They need to authorize before {formatWhen(record.currentSettlementDeadline)}, when the reservation ends.
+              They need to authorize before {formatWhen(record.currentSettlementDeadline)}, when the
+              reservation ends.
             </span>
           )}
         </NextStep>
@@ -272,11 +304,21 @@ export function ReservedStreamCard({
         </NextStep>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10 }}>
-        {next && !startsAt && <Metric label="Next payment" value={formatWhen(next.at)} emphasis mono={false} />}
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+          gap: 10,
+        }}
+      >
+        {next && !startsAt && (
+          <Metric label="Next payment" value={formatWhen(next.at)} emphasis mono={false} />
+        )}
         <Metric label="Each payment" value={`${trim(amount)} ${unit}`} />
         <Metric label="Paid so far" value={`${trim(paid)} ${unit}`} />
-        {!closed && <Metric label="Still reserved" value={`${trim(reserved)} ${unit}`} />}
+        {!closed && status !== 'NeedsFunding' && (
+          <Metric label="Still reserved" value={`${trim(reserved)} ${unit}`} />
+        )}
       </div>
 
       {state === 'Paused' && (
@@ -286,12 +328,19 @@ export function ReservedStreamCard({
       )}
       {!closed && record.currentSettlementDeadline && status !== 'AwaitingRecipients' && (
         <div style={{ fontSize: 11.5, color: 'var(--fg-3)' }}>
-          Reservation ends: <span style={{ color: 'var(--fg)' }}>{formatWhen(record.currentSettlementDeadline)}</span>
+          Reservation ends:{' '}
+          <span style={{ color: 'var(--fg)' }}>{formatWhen(record.currentSettlementDeadline)}</span>
         </div>
       )}
 
       {(notice || actionError) && (
-        <p style={{ margin: 0, fontSize: 12, color: actionError ? 'var(--danger)' : 'var(--accent)' }}>
+        <p
+          style={{
+            margin: 0,
+            fontSize: 12,
+            color: actionError ? 'var(--danger)' : 'var(--accent)',
+          }}
+        >
           {actionError ?? notice}
         </p>
       )}
@@ -302,7 +351,9 @@ export function ReservedStreamCard({
             <button
               className="btn btn-secondary"
               disabled={busy}
-              onClick={() => void runAction(() => pause.mutateAsync(record.contractId), 'Stream paused.')}
+              onClick={() =>
+                void runAction(() => pause.mutateAsync(record.contractId), 'Stream paused.')
+              }
             >
               <Pause size={14} /> Pause
             </button>
@@ -328,7 +379,7 @@ export function ReservedStreamCard({
               setCancelOpen(true);
             }}
           >
-            <XCircle size={14} /> Stop and refund
+            <XCircle size={14} /> {reserved.gt(0) ? 'Stop and refund' : 'Cancel stream'}
           </button>
         </div>
       )}
@@ -341,18 +392,31 @@ export function ReservedStreamCard({
         closeOnBackdrop={!fund.isPending}
         footer={
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-            <button className="btn btn-secondary" onClick={() => setFundingOpen(false)} disabled={fund.isPending}>
+            <button
+              className="btn btn-secondary"
+              onClick={() => setFundingOpen(false)}
+              disabled={fund.isPending}
+            >
               Close
             </button>
             {!fundMessage && (
-              <button className="btn btn-primary" type="submit" form={`stream-funding-${stream.batchId}`} disabled={fund.isPending}>
+              <button
+                className="btn btn-primary"
+                type="submit"
+                form={`stream-funding-${stream.batchId}`}
+                disabled={fund.isPending}
+              >
                 {fund.isPending ? 'Waiting for wallet…' : 'Review in wallet'}
               </button>
             )}
           </div>
         }
       >
-        <form id={`stream-funding-${stream.batchId}`} onSubmit={submitFunding} style={{ display: 'grid', gap: 12 }}>
+        <form
+          id={`stream-funding-${stream.batchId}`}
+          onSubmit={submitFunding}
+          style={{ display: 'grid', gap: 12 }}
+        >
           <div>
             <div style={{ fontSize: 11.5, color: 'var(--fg-4)' }}>You reserve</div>
             <div className="mono" style={{ fontSize: 22, color: 'var(--fg)', marginTop: 4 }}>
@@ -362,7 +426,15 @@ export function ReservedStreamCard({
               {periods} × {trim(amount)} {unit}
             </div>
           </div>
-          <div style={{ padding: 12, borderRadius: 10, background: 'var(--card-2)', fontSize: 12, color: 'var(--fg-3)' }}>
+          <div
+            style={{
+              padding: 12,
+              borderRadius: 10,
+              background: 'var(--card-2)',
+              fontSize: 12,
+              color: 'var(--fg-3)',
+            }}
+          >
             <FundingBalance
               party={party ?? undefined}
               instrumentId={record.instrumentId}
@@ -371,13 +443,15 @@ export function ReservedStreamCard({
               canTopUpLater={false}
             />
             <p style={{ margin: 0, fontSize: 11.5, lineHeight: 1.5 }}>
-              The funds stay in your wallet, locked for this stream. Anything not paid when you stop, or when the
-              reservation ends, is released back to you. Network or wallet fees may apply; your wallet shows them before
-              you approve.
+              The funds stay in your wallet, locked for this stream. Anything not paid when you
+              stop, or when the reservation ends, is released back to you. Network or wallet fees
+              may apply; your wallet shows them before you approve.
             </p>
           </div>
           <details>
-            <summary style={{ cursor: 'pointer', fontSize: 12, color: 'var(--fg-3)' }}>Reservation settings</summary>
+            <summary style={{ cursor: 'pointer', fontSize: 12, color: 'var(--fg-3)' }}>
+              Reservation settings
+            </summary>
             <div style={{ display: 'grid', gap: 10, marginTop: 10 }}>
               <label style={labelStyle}>
                 Payments to reserve
@@ -408,35 +482,58 @@ export function ReservedStreamCard({
                   required
                 />
               </label>
-              <span style={{ ...eyebrowStyle, textTransform: 'none', letterSpacing: 0, fontSize: 11 }}>
+              <span
+                style={{ ...eyebrowStyle, textTransform: 'none', letterSpacing: 0, fontSize: 11 }}
+              >
                 Reserving fewer payments than scheduled ends the stream after those.
               </span>
             </div>
           </details>
-          {fund.isError && <p style={{ margin: 0, color: 'var(--danger)', fontSize: 12 }}>{errorMessage(fund.error)}</p>}
-          {fundMessage && <p style={{ margin: 0, color: 'var(--accent)', fontSize: 12, lineHeight: 1.5 }}>{fundMessage}</p>}
+          {fund.isError && (
+            <p style={{ margin: 0, color: 'var(--danger)', fontSize: 12 }}>
+              {errorMessage(fund.error)}
+            </p>
+          )}
+          {fundMessage && (
+            <p style={{ margin: 0, color: 'var(--accent)', fontSize: 12, lineHeight: 1.5 }}>
+              {fundMessage}
+            </p>
+          )}
         </form>
       </Modal>
 
       <Modal
         open={cancelOpen}
         onClose={() => !cancel.isPending && setCancelOpen(false)}
-        title="Stop this stream"
+        title={reserved.gt(0) ? 'Stop this stream' : 'Cancel this stream'}
         closeOnBackdrop={!cancel.isPending}
         footer={
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-            <button className="btn btn-secondary" onClick={() => setCancelOpen(false)} disabled={cancel.isPending}>
+            <button
+              className="btn btn-secondary"
+              onClick={() => setCancelOpen(false)}
+              disabled={cancel.isPending}
+            >
               Keep paying
             </button>
-            <button className="btn btn-danger" onClick={() => void confirmCancel()} disabled={cancel.isPending}>
-              {cancel.isPending ? 'Stopping…' : 'Stop and refund'}
+            <button
+              className="btn btn-danger"
+              onClick={() => void confirmCancel()}
+              disabled={cancel.isPending}
+            >
+              {cancel.isPending
+                ? 'Stopping…'
+                : reserved.gt(0)
+                  ? 'Stop and refund'
+                  : 'Cancel stream'}
             </button>
           </div>
         }
       >
         <div style={{ fontSize: 12.5, lineHeight: 1.6, color: 'var(--fg-2)' }}>
           <p style={{ marginTop: 0 }}>
-            No further payments go to {displayName(recipient)}. They keep what they have already been paid.
+            No further payments go to {displayName(recipient)}. They keep what they have already
+            been paid.
           </p>
           {reserved.gt(0) && (
             <p>

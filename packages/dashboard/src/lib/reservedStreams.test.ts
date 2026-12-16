@@ -21,7 +21,13 @@ function stream(overrides: Partial<DistributionRecord> = {}): DistributionRecord
     periodSeconds: 60,
     startTime: start,
     endTime: '2026-12-11T07:06:00.000Z',
-    legs: [{ legId: 'r1', receiver: { owner: me, id: '' }, rule: { type: 'fixed', amountPerPeriod: '1' } }],
+    legs: [
+      {
+        legId: 'r1',
+        receiver: { owner: me, id: '' },
+        rule: { type: 'fixed', amountPerPeriod: '1' },
+      },
+    ],
     fundingMode: 'EscrowFunding',
     totalFunded: '6',
     totalGrossSettled: '0',
@@ -41,7 +47,9 @@ describe('reserved streams', () => {
 
   it('show what the payer is waiting for, then scheduled, then active', () => {
     const before = Date.parse(start) - 60_000;
-    expect(streamBadge(stream({ status: 'AwaitingFunding', totalFunded: '0' }), before)).toBe('Awaiting funding');
+    expect(streamBadge(stream({ status: 'AwaitingFunding', totalFunded: '0' }), before)).toBe(
+      'Awaiting funding',
+    );
     expect(streamBadge(stream(), before)).toBe('Awaiting recipient');
     const authorized = stream({
       status: 'DistributionActive',
@@ -59,6 +67,8 @@ describe('reserved streams', () => {
     });
     const asPayer = stream({ contractId: 'cid-3', viewerRole: 'payer' });
     const replaced = stream({ contractId: 'cid-4', replacedBy: 's1.r1-2' });
-    expect(awaitingYourAuthorization([waiting, done, asPayer, replaced], me).map((r) => r.contractId)).toEqual(['cid-1']);
+    expect(
+      awaitingYourAuthorization([waiting, done, asPayer, replaced], me).map((r) => r.contractId),
+    ).toEqual(['cid-1']);
   });
 });
