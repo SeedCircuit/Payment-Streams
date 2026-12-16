@@ -1,0 +1,7 @@
+{
+  "note": "Supported assets for scripts/scan-usage-report.mjs (ASSETS_FILE). A stream counts only when its instrument id and admin (the issuer or registrar party) match an entry here. Copy to config/assets.json and fill in the admin party of each asset for the network you report on; this example uses placeholders.",
+  "assets": [
+    { "label": "CC", "id": "Amulet", "admin": "DSO::REPLACE_ME_WITH_THE_NETWORK_DSO_PARTY" },
+    { "label": "USDCx", "id": "USDCx", "admin": "usdcx-registrar::REPLACE_ME_WITH_THE_USDCX_REGISTRAR_PARTY" }
+  ]
+}

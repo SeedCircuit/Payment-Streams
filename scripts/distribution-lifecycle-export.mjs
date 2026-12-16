@@ -4,6 +4,10 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 const RECORD_TEMPLATE = '#canton-streams:CantonStreams.Stream.DistributionStream:DistributionStreamRecord';
+const HOLDING_INTERFACE = '#splice-api-token-holding-v1:Splice.Api.Token.HoldingV1:Holding';
+const STREAM_ID_KEY = 'cantonstreams.dev/stream-id';
+const LEG_PERIODS_KEY = 'cantonstreams.dev/leg-periods';
+const SCALE = 10;
 
 const CHOICE_EVENTS = {
   RecordDistributionFunding: 'funded',
@@ -144,6 +148,118 @@ export function buildLifecycle(updates, {
   };
 }
 
+export function toUnits(value) {
+  const text = String(value ?? '').trim();
+  if (!/^-?\d+(\.\d+)?$/.test(text)) return null;
+  const negative = text.startsWith('-');
+  const [whole, fraction = ''] = text.replace('-', '').split('.');
+  if (fraction.length > SCALE && /[1-9]/.test(fraction.slice(SCALE))) return null;
+  const units = BigInt(whole + fraction.slice(0, SCALE).padEnd(SCALE, '0'));
+  return negative ? -units : units;
+}
+
+export function fromUnits(units) {
+  const negative = units < 0n;
+  const digits = (negative ? -units : units).toString().padStart(SCALE + 1, '0');
+  const fraction = digits.slice(-SCALE).replace(/0+$/, '');
+  return `${negative ? '-' : ''}${digits.slice(0, -SCALE)}${fraction ? `.${fraction}` : ''}`;
+}
+
+function metaValues(node, key, out = []) {
+  if (Array.isArray(node)) {
+    for (const item of node) metaValues(item, key, out);
+  } else if (node && typeof node === 'object') {
+    for (const [k, v] of Object.entries(node)) {
+      if (k === key && typeof v === 'string') out.push(v);
+      else metaValues(v, key, out);
+    }
+  }
+  return out;
+}
+
+export function deliveryOf(transaction, stream, { operator, sequences }) {
+  const events = (transaction?.events ?? []).map((event) => event.ExercisedEvent ?? event.CreatedEvent).filter(Boolean);
+  const reasons = [];
+  const settle = events.find((event) => event.choice === 'SettlementFactory_SettleBatch' && (event.actingParties ?? []).includes(operator));
+  if (!settle) reasons.push('no_settlement_by_operator');
+  const streamIds = settle ? metaValues(settle.choiceArgument, STREAM_ID_KEY) : [];
+  if (settle && !streamIds.includes(stream.streamId)) reasons.push('stream_id_mismatch');
+  const legPeriods = new Set((settle ? metaValues(settle.choiceArgument, LEG_PERIODS_KEY) : [])
+    .flatMap((value) => value.split(',').map((pair) => pair.trim())));
+  const received = new Map();
+  for (const event of events) {
+    for (const view of event.interfaceViews ?? []) {
+      const holding = view.viewValue;
+      if (!holding?.owner || !holding.instrumentId) continue;
+      if (holding.instrumentId.admin !== stream.instrument?.admin || holding.instrumentId.id !== stream.instrument?.id) continue;
+      const units = toUnits(holding.amount);
+      if (units === null) continue;
+      received.set(holding.owner, (received.get(holding.owner) ?? 0n) + units);
+    }
+  }
+  const legs = {};
+  for (const leg of stream.legs ?? []) {
+    const perPeriod = toUnits(leg.amountPerPeriod);
+    const expected = perPeriod === null ? null : perPeriod * BigInt(sequences.length);
+    const got = received.get(leg.receiver) ?? 0n;
+    const periodsTagged = legPeriods.size === 0 || sequences.every((k) => legPeriods.has(`${leg.legId}:${k}`));
+    const ok = expected !== null && expected > 0n && got === expected && periodsTagged;
+    if (!ok) reasons.push(`leg_not_delivered:${leg.legId}`);
+    legs[leg.legId] = { receiver: leg.receiver, received: fromUnits(got), expected: expected === null ? null : fromUnits(expected), periodsTagged, ok };
+  }
+  return { verified: reasons.length === 0, reasons, legs };
+}
+
+const deliveryRequest = (operator, updateId) => ({
+  updateId,
+  updateFormat: {
+    includeTransactions: {
+      eventFormat: {
+        filtersByParty: {
+          [operator]: {
+            cumulative: [
+              { identifierFilter: { InterfaceFilter: { value: { interfaceId: HOLDING_INTERFACE, includeInterfaceView: true, includeCreatedEventBlob: false } } } },
+              { identifierFilter: { WildcardFilter: { value: { includeCreatedEventBlob: false } } } },
+            ],
+          },
+        },
+        verbose: false,
+      },
+      transactionShape: 'TRANSACTION_SHAPE_LEDGER_EFFECTS',
+    },
+  },
+});
+
+export async function verifyDeliveries(lifecycle, { call }) {
+  const checks = { settlements: 0, verified: 0, failed: [] };
+  for (const stream of lifecycle.streams) {
+    const bySettlement = new Map();
+    for (const event of stream.events) {
+      if (event.type !== 'settled' || !event.settlementId) continue;
+      if (!bySettlement.has(event.settlementId)) bySettlement.set(event.settlementId, []);
+      bySettlement.get(event.settlementId).push(event);
+    }
+    for (const [settlementId, settled] of bySettlement) {
+      checks.settlements += 1;
+      let delivery;
+      try {
+        const response = await call('/v2/updates/update-by-id', deliveryRequest(lifecycle.operator, settlementId));
+        const transaction = response?.update?.Transaction?.value;
+        delivery = transaction
+          ? deliveryOf(transaction, stream, { operator: lifecycle.operator, sequences: settled.map((e) => e.sequence) })
+          : { verified: false, reasons: ['settlement_not_found'], legs: {} };
+      } catch (err) {
+        delivery = { verified: false, reasons: [`lookup_failed: ${err.message}`], legs: {} };
+      }
+      for (const event of settled) event.delivery = delivery;
+      if (delivery.verified) checks.verified += 1;
+      else checks.failed.push({ streamId: stream.streamId, settlementId, reasons: delivery.reasons });
+    }
+  }
+  lifecycle.deliveryChecks = checks;
+  return checks;
+}
+
 const offsetOf = (item) => Number(Object.values(item?.update ?? {})[0]?.value?.offset);
 
 const historyRequest = (operator, beginExclusive, endInclusive) => ({
@@ -240,6 +356,11 @@ async function main() {
     process.exit(2);
   }
   const lifecycle = buildLifecycle(history.updates, { operator, fromOffset, ...history, generatedAt: new Date().toISOString() });
+  if (env('VERIFY_DELIVERY', '1') !== '0') {
+    const checks = await verifyDeliveries(lifecycle, { call });
+    console.error(`delivery: ${checks.verified} of ${checks.settlements} settlement(s) verified on the ledger` +
+      `${checks.failed.length ? `, ${checks.failed.length} not verified` : ''}`);
+  }
   const tmp = `${out}.tmp`;
   writeFileSync(tmp, JSON.stringify(lifecycle, null, 2));
   renameSync(tmp, out);

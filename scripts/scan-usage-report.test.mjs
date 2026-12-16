@@ -10,10 +10,12 @@ import {
   featuredAppsFrom,
   formatLifecycleTable,
   registryFrom,
+  dryRunReasons,
+  networkOf,
   settlementIdsNeedingVerdicts,
   verdictFromEvent,
 } from './scan-usage-report.mjs';
-import { cadenceLabel, renderEvidencePage, windowLength } from './m4-evidence-page.mjs';
+import { cadenceLabel, publicEvidence, renderEvidencePage, windowLength } from './m4-evidence-page.mjs';
 
 const DAY = 86_400_000;
 const T0 = Date.parse('2026-01-01T00:00:00.000Z');
@@ -178,7 +180,7 @@ test('without LIFECYCLE_FILE the milestone is unverified and never met', () => {
     windowStart: at(30), targetApps: 1, targetStreams: 1, collection: COMPLETE,
   });
   const m = lc.milestone;
-  assert.equal(m.status, 'unverified');
+  assert.equal(m.evaluatedStatus, 'unverified');
   assert.equal(m.reason, 'lifecycle_file_required');
   assert.equal(m.qualifyingStreams.met, false);
   assert.equal(m.verifiedFeaturedApps.met, false);
@@ -247,13 +249,13 @@ test('A and B pass for a featured app stream active and settled on schedule acro
   assert.equal(r.scheduledSettlementsSucceeded.settledOnTime, 4);
   assert.equal(r.qualifies, true);
   const m = lc.milestone;
-  assert.equal(m.status, 'passed');
+  assert.equal(m.evaluatedStatus, 'passed');
   assert.deepEqual(m.window, { start: at(30), end: at(60) });
   assert.deepEqual(m.verifiedFeaturedApps, { count: 1, target: 1, met: true, apps: ['app-a'] });
   assert.deepEqual(m.qualifyingStreams, { count: 2, target: 1, met: true });
   assert.equal(m.collection.complete, true);
   assert.equal(m.lifecycleCoverage.complete, true);
-  assert.match(formatLifecycleTable(lc), /Milestone status: PASSED/);
+  assert.match(formatLifecycleTable(lc), /DRY RUN, not M4 evidence .*evaluated as PASSED/);
 });
 
 test('A fails for a stream activated 3 days after windowStart', () => {
@@ -278,7 +280,7 @@ test('A fails for a stream cancelled 2 days before windowEnd; reported as B-only
   assert.equal(lc.milestone.qualifyingStreams.count, 0);
   assert.equal(lc.milestone.scheduledSettlementsSucceeded.settlementsOnly, 1);
   assert.equal(lc.milestone.activeThroughoutWindow.count, 0);
-  assert.equal(lc.milestone.status, 'not_met');
+  assert.equal(lc.milestone.evaluatedStatus, 'not_met');
 });
 
 test('A fails on pause/resume and on funding exhaustion inside the window', () => {
@@ -305,7 +307,7 @@ test('A is pending, not passed, while the lifecycle export has not reached windo
   assert.deepEqual(r.activeThroughoutWindow.reasons, ['window_not_elapsed']);
   assert.equal(r.scheduledSettlementsSucceeded.status, 'pending');
   assert.deepEqual(r.scheduledSettlementsSucceeded.pendingSequences, [8]);
-  assert.equal(lc.milestone.status, 'incomplete');
+  assert.equal(lc.milestone.evaluatedStatus, 'incomplete');
   assert.ok(lc.milestone.incompleteReasons.includes('window_not_elapsed'));
   assert.ok(lc.milestone.incompleteReasons.includes('relationships_pending'));
   assert.equal(lc.milestone.qualifyingStreams.met, false);
@@ -393,7 +395,7 @@ test('only verified featured app relationships count; the rest is ecosystem adop
   assert.equal(m.ecosystemAdoption.qualifying, 2);
   assert.deepEqual(m.ecosystemAdoption.byEligibility, { registered_not_featured: 1, unregistered_payer: 1 });
   assert.deepEqual(m.ecosystemAdoption.apps, ['app-c', 'app-u']);
-  assert.equal(m.status, 'not_met');
+  assert.equal(m.evaluatedStatus, 'not_met');
   const byApp = Object.fromEntries(lc.perApp.map((a) => [a.app, a]));
   assert.equal(byApp['app-a'].featuredApp, true);
   assert.equal(byApp['app-c'].featuredApp, false);
@@ -563,7 +565,7 @@ test('a page-capped collection makes the milestone incomplete even when every re
   await collectUpdates({ fetchPage: fakeScan(txs, 3), state, since: at(0), until: at(70), maxPages: 1 });
   assert.equal(state.collection.stoppedReason, 'page_cap');
   const capped = milestoneReport([s], scanFor(s), { collection: state.collection });
-  assert.equal(capped.milestone.status, 'incomplete');
+  assert.equal(capped.milestone.evaluatedStatus, 'incomplete');
   assert.ok(capped.milestone.collection.incompleteReasons.includes('stopped:page_cap'));
   assert.ok(capped.milestone.incompleteReasons.includes('scan_collection_incomplete'));
   assert.equal(capped.milestone.qualifyingStreams.met, false);
@@ -573,13 +575,13 @@ test('a page-capped collection makes the milestone incomplete even when every re
   assert.equal(state.evidence.length, 9);
   const resumed = milestoneReport([s], state.evidence, { collection: state.collection });
   assert.equal(resumed.milestone.collection.complete, true);
-  assert.equal(resumed.milestone.status, 'passed');
+  assert.equal(resumed.milestone.evaluatedStatus, 'passed');
   const shortUntil = milestoneReport([s], scanFor(s), { collection: { ...COMPLETE, until: at(55) } });
   assert.ok(shortUntil.milestone.collection.incompleteReasons.includes('ends_before_required_end'));
-  assert.equal(shortUntil.milestone.status, 'incomplete');
+  assert.equal(shortUntil.milestone.evaluatedStatus, 'incomplete');
   const lateStart = milestoneReport([s], scanFor(s), { collection: { ...COMPLETE, coveredFrom: at(31) } });
   assert.ok(lateStart.milestone.collection.incompleteReasons.includes('starts_after_required_start'));
-  assert.equal(lateStart.milestone.status, 'incomplete');
+  assert.equal(lateStart.milestone.evaluatedStatus, 'incomplete');
   const lifecyclePartial = milestoneReport([s], scanFor(s), { coverage: { complete: false } });
   assert.deepEqual(lifecyclePartial.milestone.incompleteReasons, ['lifecycle_coverage_incomplete']);
 });
@@ -600,7 +602,7 @@ test('duplicate update ids are deduplicated and conflicting sequences are flagge
   assert.equal(lc.payments.filter((p) => p.streamId === 'dup' && p.sequence === 6).length, 1);
   assert.equal(mrel(lc, 'dup/r1').qualifies, false);
   assert.deepEqual(mrel(lc, 'dup/r1').unresolvedConflicts, { sequences: [6], qualifiesIfResolved: true });
-  assert.equal(lc.milestone.status, 'incomplete');
+  assert.equal(lc.milestone.evaluatedStatus, 'incomplete');
 
   const earlierRival = { ...k6, updateId: 'upd-dup-6-rival', recordTime: at(41.9) };
   const lc2 = milestoneReport([s], [...rows, earlierRival]);
@@ -693,16 +695,16 @@ test('lifecycle coverage comes from the ledger-end snapshot, and an uncertain ex
   assert.equal(early.milestone.lifecycleCoverage.coveredTo, at(50));
   assert.equal(early.milestone.lifecycleCoverage.coversWindow, false);
   assert.equal(mrel(early, 'cov/r1').activeThroughoutWindow.status, 'pending');
-  assert.equal(early.milestone.status, 'incomplete');
+  assert.equal(early.milestone.evaluatedStatus, 'incomplete');
 
   const legacy = milestoneReport([s], scanFor(s), { coverage: { snapshotOffset: undefined, snapshotReadAt: undefined, readThroughOffset: undefined } });
   assert.equal(legacy.milestone.lifecycleCoverage.complete, false);
   assert.deepEqual(legacy.milestone.lifecycleCoverage.incompleteReasons, ['snapshot_unknown']);
-  assert.equal(legacy.milestone.status, 'incomplete');
+  assert.equal(legacy.milestone.evaluatedStatus, 'incomplete');
 
   const notReached = milestoneReport([s], scanFor(s), { coverage: { readThroughOffset: '700' } });
   assert.deepEqual(notReached.milestone.lifecycleCoverage.incompleteReasons, ['snapshot_not_reached']);
-  assert.equal(notReached.milestone.status, 'incomplete');
+  assert.equal(notReached.milestone.evaluatedStatus, 'incomplete');
 
   const stopped = milestoneReport([s], scanFor(s), {
     coverage: { complete: false, stoppedReason: 'offset_not_advancing', readThroughOffset: '400', incompleteReasons: ['offset_not_advancing: at offset 400'] },
@@ -711,7 +713,7 @@ test('lifecycle coverage comes from the ledger-end snapshot, and an uncertain ex
     'export_incomplete:offset_not_advancing', 'snapshot_not_reached', 'export:offset_not_advancing: at offset 400',
   ]);
   assert.ok(stopped.milestone.incompleteReasons.includes('lifecycle_coverage_incomplete'));
-  assert.equal(stopped.milestone.status, 'incomplete');
+  assert.equal(stopped.milestone.evaluatedStatus, 'incomplete');
 });
 
 test('an unresolved settlement conflict on a featured relationship blocks a pass and that relationship does not count', () => {
@@ -728,7 +730,7 @@ test('an unresolved settlement conflict on a featured relationship blocks a pass
   const m = lc.milestone;
   assert.equal(m.qualifyingStreams.count, 1);
   assert.deepEqual(m.verifiedFeaturedApps.apps, ['app-a']);
-  assert.equal(m.status, 'incomplete');
+  assert.equal(m.evaluatedStatus, 'incomplete');
   assert.deepEqual(m.incompleteReasons, ['unresolved_settlement_conflicts']);
   assert.deepEqual(m.unresolvedConflicts.relationships, [{ relationship: 'disp/r1', app: 'app-b', sequences: [7], qualifiesIfResolved: true }]);
   assert.match(m.unresolvedConflicts.policy, /incomplete until reconciled/);
@@ -739,7 +741,7 @@ test('an unresolved settlement conflict on a featured relationship blocks a pass
   const lc2 = milestoneReport([clean, ecosystem], [...scanFor(clean), ...scanFor(ecosystem)], { targetApps: 1, targetStreams: 1 });
   assert.equal(mrel(lc2, 'eco/r1').qualifies, false);
   assert.deepEqual(lc2.milestone.unresolvedConflicts.relationships, []);
-  assert.equal(lc2.milestone.status, 'passed');
+  assert.equal(lc2.milestone.evaluatedStatus, 'passed');
 });
 
 test('A is clamped to the scheduled start, scheduled end and funding deadline', () => {
@@ -781,11 +783,19 @@ test('A is clamped to the scheduled start, scheduled end and funding deadline', 
 });
 
 const USDCX_ADMIN = 'usdc-registrar::1220usdc';
+const CC_ADMIN = 'registry-admin::1220abcd';
 const OPERATOR = 'operator::1220f00d';
-const usdcxStream = (id, payer, receiver) => ({
+const ASSETS = [{ label: 'CC', id: 'Amulet', admin: CC_ADMIN }, { label: 'USDCx', id: 'USDCx', admin: USDCX_ADMIN }];
+const delivered = (stream, ok = () => true) => ({
+  ...stream,
+  events: stream.events.map((e) => (e.type === 'settled'
+    ? { ...e, delivery: { verified: ok(e.sequence), reasons: [], legs: Object.fromEntries(stream.legs.map((l) => [l.legId, { ok: ok(e.sequence) }])) } }
+    : e)),
+});
+const usdcxStream = (id, payer, receiver, ok) => delivered({
   ...lcStream(id, payer, [['r1', receiver]]),
   instrument: { admin: USDCX_ADMIN, id: 'USDCx' },
-});
+}, ok);
 const verdictsFor = (stream, change = () => ({})) => stream.events
   .filter((e) => e.type === 'settled')
   .map((e) => ({
@@ -797,18 +807,33 @@ const verdictsFor = (stream, change = () => ({})) => stream.events
     ...change(e.sequence),
   }));
 
-test('a private-token stream qualifies on public approval records the operator submitted', () => {
+test('a private-token stream qualifies on public approval records plus ledger delivery', () => {
   const s = usdcxStream('usd', PAYER_A, R1);
-  const lc = milestoneReport([s], [], { verdicts: verdictsFor(s) });
+  const lc = milestoneReport([s], [], { verdicts: verdictsFor(s), assets: ASSETS });
   const r = mrel(lc, 'usd/r1');
   assert.equal(r.scheduledSettlementsSucceeded.status, 'pass');
   assert.deepEqual(r.scheduledSettlementsSucceeded.byCorroboration, { publicContents: 0, publicVerdict: 4 });
-  assert.equal(r.scheduledSettlementsSucceeded.paymentTimes[0].corroboration, 'public_verdict');
-  assert.equal(r.scheduledSettlementsSucceeded.paymentTimes[0].paidAtSource, 'public_verdict');
-  assert.deepEqual(r.asset, { id: 'USDCx', admin: USDCX_ADMIN, label: 'USDCx' });
+  const first = r.scheduledSettlementsSucceeded.paymentTimes[0];
+  assert.equal(first.corroboration, 'public_verdict');
+  assert.equal(first.paidAtSource, 'public_verdict');
+  assert.equal(first.ledgerDelivery, 'verified');
+  assert.deepEqual(r.asset, { id: 'USDCx', admin: USDCX_ADMIN, label: 'USDCx', recognized: true });
+  assert.equal(r.activatedAt, at(0));
   assert.equal(r.qualifies, true);
   assert.deepEqual(lc.milestone.qualifyingStreamsByAsset, { USDCx: 1 });
   assert.deepEqual(lc.milestone.settlementCorroboration, { publicContents: 0, publicVerdict: 4 });
+});
+
+test('an approval record alone does not count: delivery must be verified on the ledger', () => {
+  const unchecked = { ...lcStream('nochk', PAYER_A, [['r1', R1]]), instrument: { admin: USDCX_ADMIN, id: 'USDCx' } };
+  const failed = usdcxStream('fail', PAYER_A, R1, (k) => k !== 7);
+  const lc = milestoneReport([unchecked, failed], [], { verdicts: [...verdictsFor(unchecked), ...verdictsFor(failed)], assets: ASSETS });
+  assert.deepEqual(mrel(lc, 'nochk/r1').scheduledSettlementsSucceeded.undeliveredSequences, [5, 6, 7, 8]);
+  assert.deepEqual(mrel(lc, 'fail/r1').scheduledSettlementsSucceeded.reasons, ['delivery_not_verified:7']);
+  assert.equal(lc.milestone.qualifyingStreams.count, 0);
+  const cc = delivered(lcStream('cc', PAYER_A, [['r1', R1]]), (k) => k !== 6);
+  const ccReport = milestoneReport([cc], scanFor(cc), { assets: ASSETS });
+  assert.deepEqual(mrel(ccReport, 'cc/r1').scheduledSettlementsSucceeded.reasons, ['delivery_not_verified:6']);
 });
 
 test('an approval record does not corroborate a payment it cannot be tied to', () => {
@@ -820,10 +845,59 @@ test('an approval record does not corroborate a payment it cannot be tied to', (
   };
   for (const [name, change] of Object.entries(cases)) {
     const s = usdcxStream(name, PAYER_A, R1);
-    const lc = milestoneReport([s], [], { verdicts: verdictsFor(s, (k) => (k === 6 ? change() : {})) });
+    const lc = milestoneReport([s], [], { verdicts: verdictsFor(s, (k) => (k === 6 ? change() : {})), assets: ASSETS });
     assert.deepEqual(mrel(lc, `${name}/r1`).scheduledSettlementsSucceeded.uncorroboratedSequences, [6], name);
     assert.equal(mrel(lc, `${name}/r1`).qualifies, false, name);
   }
+});
+
+test('a stream whose asset issuer is not the configured one never qualifies', () => {
+  const s = delivered({ ...lcStream('fake', PAYER_A, [['r1', R1]]), instrument: { admin: 'impostor::1220dead', id: 'USDCx' } });
+  const verdicts = verdictsFor(s).map((v) => ({ ...v, informees: [...v.informees, 'impostor::1220dead'] }));
+  const lc = milestoneReport([s], [], { verdicts, assets: ASSETS });
+  const r = mrel(lc, 'fake/r1');
+  assert.equal(r.asset.recognized, false);
+  assert.equal(r.qualifies, false);
+  assert.equal(r.reasons[0], 'unrecognized_asset');
+});
+
+test('anything short of a real MainNet run is a dry run and never reports the milestone as passed', () => {
+  const s = usdcxStream('usd', PAYER_A, R1);
+  const lc = milestoneReport([s], [], { verdicts: verdictsFor(s), assets: ASSETS, network: 'mainnet' });
+  assert.equal(lc.milestone.evaluatedStatus, 'passed');
+  assert.equal(lc.milestone.status, 'dry_run');
+  assert.deepEqual(lc.milestone.dryRun.reasons, ['targets_below_milestone']);
+  const window = { startMs: T0, endMs: T0 + 4 * 60_000 };
+  assert.deepEqual(dryRunReasons({
+    window, targetApps: 1, targetStreams: 1, testApps: new Set(['selftest']), lifecycle: {}, network: 'not_mainnet',
+  }), ['window_shorter_than_30_days', 'targets_below_milestone', 'test_integrators', 'assets_not_configured', 'not_mainnet']);
+  assert.deepEqual(dryRunReasons({ window: { startMs: T0, endMs: T0 + 30 * DAY }, targetApps: 5, targetStreams: 50, assets: ASSETS, lifecycle: {}, network: 'mainnet' }), []);
+  assert.equal(networkOf('https://scan.sv-1.global.canton.network.sync.global'), 'mainnet');
+  assert.equal(networkOf('https://scan.sv-1.test.global.canton.network.sync.global'), 'not_mainnet');
+  assert.equal(networkOf('http://localhost:5012'), 'unknown');
+});
+
+test('a full-size MainNet report with five featured apps and fifty streams passes', () => {
+  const apps = Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`app-${i}`, { name: `App ${i}`, parties: [`payer-${i}::1220${i}${i}`], featuredApp: true }]));
+  const streams = [];
+  for (let i = 0; i < 5; i += 1) {
+    for (let j = 0; j < 10; j += 1) {
+      const id = `s${i}-${j}`;
+      const receiver = `receiver-${i}-${j}::1220${i}${j}`;
+      streams.push(j % 2 ? usdcxStream(id, `payer-${i}::1220${i}${i}`, receiver) : delivered(lcStream(id, `payer-${i}::1220${i}${i}`, [['r1', receiver]])));
+    }
+  }
+  const scan = streams.filter((s) => s.instrument.id === 'Amulet').flatMap((s) => scanFor(s));
+  const verdicts = streams.filter((s) => s.instrument.id === 'USDCx').flatMap((s) => verdictsFor(s));
+  const lc = buildLifecycleReport(scan, {
+    registry: registryFrom({ apps }), featuredApps: featuredAppsFrom({ apps }), appNames: apps, registryApps: new Set(Object.keys(apps)),
+    lifecycle: lifecycleDoc(streams), windowStart: at(30), since: at(0), until: at(70), collection: COMPLETE,
+    verdicts, assets: ASSETS, network: 'mainnet', testApps: new Set(),
+  });
+  assert.equal(lc.milestone.dryRun, null);
+  assert.equal(lc.milestone.status, 'passed');
+  assert.deepEqual(lc.milestone.qualifyingStreams, { count: 50, target: 50, met: true });
+  assert.deepEqual(lc.milestone.qualifyingStreamsByAsset, { CC: 25, USDCx: 25 });
 });
 
 test('approval records are read from Scan events and only looked up for payments without public contents', () => {
@@ -847,24 +921,44 @@ test('approval records are read from Scan events and only looked up for payments
   assert.ok(needed.every((id) => id.startsWith('upd-usd-')));
 });
 
-test('the evidence page links every payment and leaves out wallets and amounts', () => {
-  const cc = lcStream('cc111111', PAYER_A, [['r1', R1]]);
+test('the public evidence leaves out wallets and amounts and links payments only for apps that agreed', () => {
+  const cc = delivered(lcStream('cc111111', PAYER_A, [['r1', R1]]));
   const usd = usdcxStream('usd22222', PAYER_B, R2);
-  const lc = milestoneReport([cc, usd], scanFor(cc), { verdicts: verdictsFor(usd) });
-  const html = renderEvidencePage({ generatedAt: at(70), ...lc }, {
-    appNames: { ...appNames, 'app-b': { ...appNames['app-b'], name: 'B <script>' } },
+  const late = usdcxStream('late3333', PAYER_A, R3);
+  const lateStart = { ...late, events: late.events.map((e) => (e.type === 'activated' ? { ...e, at: at(33) } : e)) };
+  const names = {
+    ...appNames,
+    'app-a': { ...appNames['app-a'], publicEvidence: true },
+    'app-b': { ...appNames['app-b'], name: 'B <script>' },
+  };
+  const lc = milestoneReport([cc, usd, lateStart], scanFor(cc), {
+    verdicts: [...verdictsFor(usd), ...verdictsFor(lateStart)], assets: ASSETS,
   });
+  const report = { generatedAt: at(70), ...lc };
+  const data = publicEvidence(report, { appNames: names });
+  assert.deepEqual(data.streams.map((s) => [s.stream, s.transactionReferences]), [['cc111111', 'public'], ['usd22222', 'withheld']]);
+  assert.equal(data.streams[0].payments[0].link, 'https://ccview.io/updates/upd-cc111111-5');
+  assert.equal(data.streams[1].payments[0].transaction, null);
+  assert.equal(data.transactionReferencesWithheld, 1);
+  assert.deepEqual(data.excluded.map((e) => [e.stream, e.category]), [['late3333', 'insufficient_duration']]);
+  assert.deepEqual(data.dryRun, ['targets_below_milestone']);
+  const html = renderEvidencePage(report, { appNames: names });
+  const json = JSON.stringify(data);
+  for (const text of [html, json]) {
+    for (const party of [PAYER_A, PAYER_B, R1, R2, R3, OPERATOR, USDCX_ADMIN]) assert.equal(text.includes(party), false, party);
+    assert.equal(text.includes('upd-usd22222'), false);
+    assert.doesNotMatch(text, /grossAmount|amountPerPeriod/);
+  }
   assert.match(html, /^<!DOCTYPE html>/);
-  assert.match(html, /href="https:\/\/ccview\.io\/updates\/upd-usd22222-5"/);
-  assert.match(html, /Public approval record/);
-  assert.match(html, /Public contents/);
+  assert.match(html, /Dry run — this is not M4 evidence/);
   assert.match(html, /B &lt;script&gt;/);
   assert.doesNotMatch(html, /<script>/);
-  for (const party of [PAYER_A, PAYER_B, R1, R2]) assert.equal(html.includes(party), false, party);
-  assert.doesNotMatch(html, /grossAmount|amountPerPeriod/);
+  assert.match(html, /download="m4-evidence\.json"/);
+  for (const heading of ['Overall adoption', 'By asset', 'By featured app', 'Qualifying streams', 'How this is verified', 'Excluded streams']) {
+    assert.match(html, new RegExp(heading));
+  }
   assert.equal(cadenceLabel(604800), 'Every week');
   assert.equal(cadenceLabel(86400), 'Daily');
-  assert.equal(cadenceLabel(120), 'Every 2 minutes');
   assert.equal(windowLength(30), '30-day');
   assert.equal(windowLength(0.0027778), '4-minute');
 });

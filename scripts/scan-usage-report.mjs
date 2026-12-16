@@ -43,13 +43,14 @@
  *   META_KEY / APP_META_KEY / INTEGRATOR_META_KEY / REF_PATTERN overrides
  *   QUALIFY_DAYS=30 MAX_GAP_FACTOR=1.5 WINDOW_START WINDOW_END TARGET_APPS=5 TARGET_STREAMS=50
  *   LIFECYCLE_FILE=lifecycle.json SETTLE_GRACE_SECONDS=86400 MIGRATION_ID MAX_PAGES=2000 PAGE_SIZE=100
- *   EVIDENCE_HTML=evidence.html EXPLORER_URL=https://ccview.io/updates/
+ *   ASSETS_FILE=config/assets.json NETWORK=mainnet
+ *   EVIDENCE_HTML=evidence.html EVIDENCE_JSON=evidence.json EXPLORER_URL=https://ccview.io/updates/
 
  */
 
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { renderEvidencePage } from './m4-evidence-page.mjs';
+import { publicEvidence, renderEvidencePage } from './m4-evidence-page.mjs';
 
 const env = (k, d = '') => String(process.env[k] ?? d).trim();
 const SCAN = env('SCAN_URL').replace(/\/+$/, '');
@@ -602,9 +603,40 @@ export function verdictCorroborates(verdict, { operator, payer, receiver, assetA
     && (!assetAdmin || parties.has(assetAdmin));
 }
 
-export function assetOf(instrument) {
+export const M4_MIN_DAYS = 30;
+export const M4_TARGET_APPS = 5;
+export const M4_TARGET_STREAMS = 50;
+
+export function assetOf(instrument, assets) {
   const id = instrument?.id ?? null;
-  return { id, admin: instrument?.admin ?? null, label: id === 'Amulet' ? 'CC' : id ?? 'unknown' };
+  const admin = instrument?.admin ?? null;
+  if (!assets) return { id, admin, label: id === 'Amulet' ? 'CC' : id ?? 'unknown', recognized: null };
+  const match = assets.find((a) => a.id === id && a.admin === admin);
+  return { id, admin, label: match?.label ?? id ?? 'unknown', recognized: Boolean(match) };
+}
+
+export function networkOf(scanUrl) {
+  const host = (() => {
+    try {
+      return new URL(scanUrl).hostname;
+    } catch {
+      return '';
+    }
+  })();
+  if (!host) return 'unknown';
+  if (/(^|\.)(test|dev)\.global\.canton\.network\.sync\.global$/.test(host)) return 'not_mainnet';
+  if (/(^|\.)global\.canton\.network\.sync\.global$/.test(host)) return 'mainnet';
+  return 'unknown';
+}
+
+export function dryRunReasons({ window, targetApps, targetStreams, testApps = new Set(), assets, lifecycle, network }) {
+  const reasons = [];
+  if (!window || window.endMs - window.startMs < M4_MIN_DAYS * DAY_MS) reasons.push('window_shorter_than_30_days');
+  if (targetApps < M4_TARGET_APPS || targetStreams < M4_TARGET_STREAMS) reasons.push('targets_below_milestone');
+  if (testApps.size) reasons.push('test_integrators');
+  if (lifecycle && !assets) reasons.push('assets_not_configured');
+  if (network !== undefined && network !== 'mainnet') reasons.push(network === 'unknown' ? 'network_unknown' : 'not_mainnet');
+  return reasons;
 }
 
 export function settlementIdsNeedingVerdicts(lifecycle, evidence = []) {
@@ -629,7 +661,7 @@ export function evaluateScheduledSettlements(stream, legId, window, {
     const k = intOf(ev.sequence);
     if (ev.type === 'settled' && k !== undefined && !settledBySequence.has(k)) settledBySequence.set(k, ev);
   }
-  const seq = { onTime: [], late: [], missing: [], uncorroborated: [], pending: [], recordedLate: [] };
+  const seq = { onTime: [], late: [], missing: [], uncorroborated: [], undelivered: [], pending: [], recordedLate: [] };
   const paymentTimes = [];
   const receiver = (stream.legs ?? []).find((l) => l.legId === legId)?.receiver;
   const byCorroboration = { publicContents: 0, publicVerdict: 0 };
@@ -648,9 +680,11 @@ export function evaluateScheduledSettlements(stream, legId, window, {
     const byVerdict = !corroborated && verdictCorroborates(verdict, {
       operator, payer: stream.payer, receiver, assetAdmin: stream.instrument?.admin ?? undefined,
     });
+    const delivered = settled.delivery ? settled.delivery.legs?.[legId]?.ok === true : null;
     if (corroborated) byCorroboration.publicContents += 1;
     else if (byVerdict) byCorroboration.publicVerdict += 1;
     else seq.uncorroborated.push(k);
+    if (delivered === false || (byVerdict && delivered !== true)) seq.undelivered.push(k);
     const paidMs = corroborated ? toMs(row.recordTime) : byVerdict ? toMs(verdict.recordTime) : toMs(settled.settledAt ?? settled.at);
     const source = corroborated ? 'scan_settlement' : byVerdict ? 'public_verdict' : settled.settledAt ? 'recorded_settled_at' : 'recorded_at';
     (Number.isFinite(paidMs) && paidMs <= dueMs + graceMs ? seq.onTime : seq.late).push(k);
@@ -663,6 +697,7 @@ export function evaluateScheduledSettlements(stream, legId, window, {
       recordedAt: settled.at ?? null,
       updateId: settled.settlementId ?? null,
       corroboration: corroborated ? 'public_contents' : byVerdict ? 'public_verdict' : null,
+      ledgerDelivery: delivered === null ? 'not_checked' : delivered ? 'verified' : 'not_verified',
       ...(byVerdict && verdict.appActivityParties?.length ? { appActivityParties: verdict.appActivityParties } : {}),
     });
   }
@@ -671,6 +706,7 @@ export function evaluateScheduledSettlements(stream, legId, window, {
     ...seq.missing.map((k) => `missing_settlement:${k}`),
     ...seq.late.map((k) => `late_settlement:${k}`),
     ...seq.uncorroborated.map((k) => `uncorroborated_settlement:${k}`),
+    ...seq.undelivered.map((k) => `delivery_not_verified:${k}`),
   ];
   const status = reasons.length ? 'fail' : seq.pending.length ? 'pending' : 'pass';
   if (status === 'pending') reasons.push('window_not_elapsed');
@@ -679,7 +715,7 @@ export function evaluateScheduledSettlements(stream, legId, window, {
     due: due.length, settledOnTime: seq.onTime.length, late: seq.late.length, missing: seq.missing.length,
     uncorroborated: seq.uncorroborated.length, pending: seq.pending.length, byCorroboration,
     dueSequences: due.map((d) => d.k), lateSequences: seq.late, missingSequences: seq.missing,
-    uncorroboratedSequences: seq.uncorroborated, pendingSequences: seq.pending,
+    uncorroboratedSequences: seq.uncorroborated, undeliveredSequences: seq.undelivered, pendingSequences: seq.pending,
     recordedLateSequences: seq.recordedLate, paymentTimes,
   };
 }
@@ -1014,18 +1050,21 @@ export function buildLifecycleReport(evidence, opts = {}) {
         : featuredApps.has(registryApp) ? 'verified_featured_app' : 'registered_not_featured';
       for (const leg of stream.legs) {
         const scheduled = evaluateScheduledSettlements(stream, leg.legId, window, { graceMs, coverageToMs, scanByUpdateId, verdictByUpdateId, operator });
-        const wouldQualify = passes(active) && passes(scheduled);
+        const asset = assetOf(stream.instrument, opts.assets);
+        const assetOk = asset.recognized !== false;
+        const wouldQualify = passes(active) && passes(scheduled) && assetOk;
         const rec = {
           relationship: `${stream.streamId}/${leg.legId}`, streamId: stream.streamId, legId: leg.legId,
           payer: stream.payer, receiver: leg.receiver,
           app: attribution.app, attributedBy: attribution.source, eligibility,
-          asset: assetOf(stream.instrument),
+          asset,
+          activatedAt: (stream.events ?? []).find((e) => e.type === 'activated')?.at ?? null,
           periodSeconds: Number(stream.periodSeconds) || null,
           startTime: stream.startTime ?? null, endTime: stream.endTime ?? null,
           activeThroughoutWindow: active,
           scheduledSettlementsSucceeded: scheduled,
           qualifies: wouldQualify && conflictSequences.length === 0,
-          reasons: [...active.reasons, ...scheduled.reasons, ...conflictSequences.map((k) => `unresolved_settlement_conflict:${k}`)],
+          reasons: [...(assetOk ? [] : ['unrecognized_asset']), ...active.reasons, ...scheduled.reasons, ...conflictSequences.map((k) => `unresolved_settlement_conflict:${k}`)],
           ...(conflictSequences.length ? { unresolvedConflicts: { sequences: conflictSequences, qualifiesIfResolved: wouldQualify } } : {}),
         };
         const exclusion = exclusionReasons(stream.payer, leg.receiver, excludeParties);
@@ -1087,9 +1126,17 @@ export function buildLifecycleReport(evidence, opts = {}) {
   const appsMet = final && verifiedApps.length >= targetApps;
   const streamsMet = final && featuredQualifying.length >= targetStreams;
   if (status === undefined) status = !final ? 'incomplete' : appsMet && streamsMet ? 'passed' : 'not_met';
+  const dryRun = dryRunReasons({
+    window, targetApps, targetStreams, testApps: opts.testApps, assets: opts.assets, lifecycle, network: opts.network,
+  });
+  const evaluatedStatus = status;
+  if (dryRun.length) status = 'dry_run';
 
   const milestone = {
     status,
+    evaluatedStatus,
+    dryRun: dryRun.length ? { reasons: dryRun, note: 'not M4 evidence: a dry run never reports the milestone as passed' } : null,
+    network: opts.network ?? null,
     reason,
     incompleteReasons,
     window: window ? { start: window.start, end: window.end } : null,
@@ -1123,6 +1170,7 @@ export function buildLifecycleReport(evidence, opts = {}) {
   return {
     config: {
       qualifyDays, settleGraceSeconds, maxGapFactor, window: milestone.window, targetApps, targetStreams,
+      assets: opts.assets ?? null,
       featuredApps: [...featuredApps].sort(),
     },
     milestone,
@@ -1158,8 +1206,10 @@ export function formatLifecycleTable(lifecycle) {
   const s = lifecycle.scanOnlyUnverified;
   lines.push(
     '',
-    `Milestone status: ${m.status.toUpperCase()}` +
-      `${m.reason ? ` (${m.reason})` : ''}${m.incompleteReasons.length ? ` (${m.incompleteReasons.join(', ')})` : ''}`,
+    m.dryRun
+      ? `Milestone status: DRY RUN, not M4 evidence (${m.dryRun.reasons.join(', ')}); evaluated as ${m.evaluatedStatus.toUpperCase()}`
+      : `Milestone status: ${m.status.toUpperCase()}` +
+        `${m.reason ? ` (${m.reason})` : ''}${m.incompleteReasons.length ? ` (${m.incompleteReasons.join(', ')})` : ''}`,
     `  Window: ${m.window ? `${m.window.start} → ${m.window.end}` : 'not set'}, settle grace ${m.settleGraceSeconds}s`,
     `  Verified featured apps with >=1 qualifying stream: ${m.verifiedFeaturedApps.count} / ${m.verifiedFeaturedApps.target}`,
     `  Qualifying streams (featured apps, A and B): ${m.qualifyingStreams.count} / ${m.qualifyingStreams.target}`,
@@ -1272,6 +1322,9 @@ async function main() {
     : { apps: {} };
   const partyToApp = registryFrom(integrators);
   const featuredApps = featuredAppsFrom(integrators);
+  const testApps = new Set(Object.entries(integrators.apps ?? {}).filter(([, info]) => info?.test === true).map(([app]) => app));
+  const assets = env('ASSETS_FILE') ? JSON.parse(readFileSync(env('ASSETS_FILE'), 'utf8')).assets : undefined;
+  const network = env('NETWORK') || networkOf(SCAN);
   const lifecycle = LIFECYCLE_FILE ? parseLifecycle(JSON.parse(readFileSync(LIFECYCLE_FILE, 'utf8'))) : undefined;
   const window = resolveWindow({ windowStart: WINDOW_START || undefined, windowEnd: WINDOW_END || undefined, qualifyDays: QUALIFY_DAYS });
 
@@ -1363,6 +1416,7 @@ async function main() {
     targetApps: TARGET_APPS, targetStreams: TARGET_STREAMS,
     collection: state.collection,
     verdicts: Object.values(state.verdicts),
+    assets, testApps, network,
   });
   const milestoneByApp = new Map(lifecycleReport.perApp.map((a) => [a.app, a]));
   const evaluated = lifecycleReport.payments;
@@ -1515,11 +1569,13 @@ async function main() {
     evidence: STATE_FILE ? `see ${STATE_FILE}` : lifecycleReport.evidence,
   };
   console.log(JSON.stringify(report, null, 2));
+  const pageOpts = { appNames: integrators.apps ?? {}, explorerUrl: env('EXPLORER_URL') || undefined };
+  if (env('EVIDENCE_JSON')) {
+    writeFileSync(env('EVIDENCE_JSON'), JSON.stringify(publicEvidence(report, pageOpts), null, 2));
+    console.error(`public evidence json -> ${env('EVIDENCE_JSON')}`);
+  }
   if (env('EVIDENCE_HTML')) {
-    writeFileSync(env('EVIDENCE_HTML'), renderEvidencePage(report, {
-      appNames: integrators.apps ?? {},
-      explorerUrl: env('EXPLORER_URL') || undefined,
-    }));
+    writeFileSync(env('EVIDENCE_HTML'), renderEvidencePage(report, pageOpts));
     console.error(`evidence page -> ${env('EVIDENCE_HTML')}`);
   }
 

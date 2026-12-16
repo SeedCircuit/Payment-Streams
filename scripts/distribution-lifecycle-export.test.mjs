@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildLifecycle, collectHistory } from './distribution-lifecycle-export.mjs';
+import { buildLifecycle, collectHistory, deliveryOf, fromUnits, toUnits, verifyDeliveries } from './distribution-lifecycle-export.mjs';
 import { buildLifecycleReport, featuredAppsFrom, registryFrom } from './scan-usage-report.mjs';
 
 const TEMPLATE = 'pkg:CantonStreams.Stream.DistributionStream:DistributionStreamRecord';
@@ -190,7 +190,7 @@ test('an exported history feeds the usage report end to end', () => {
   const relationship = report.relationships.find((r) => r.relationship === 's1/r1');
   assert.equal(relationship.activeThroughoutWindow.status, 'pass');
   assert.equal(relationship.scheduledSettlementsSucceeded.status, 'pass');
-  assert.equal(report.milestone.status, 'passed');
+  assert.equal(report.milestone.evaluatedStatus, 'passed');
   assert.equal(report.milestone.qualifyingStreams.count, 1);
 });
 
@@ -297,4 +297,66 @@ test('exports the scheduled start, end and funding deadlines the report clamps t
   assert.equal(stream.endTime, '2027-02-12T00:00:00.000Z');
   assert.equal(stream.currentSettlementDeadline, '2027-02-20T00:00:00.000Z');
   assert.equal(stream.events.find((e) => e.type === 'funded').settlementDeadline, '2027-02-20T00:00:00.000Z');
+});
+
+const DELIVERY_OPERATOR = 'operator::1220f00d';
+const deliveryStream = {
+  streamId: 'b1.r1',
+  instrument: { admin: 'registrar::1220aaaa', id: 'USDCx' },
+  legs: [{ legId: 'r1', receiver: 'receiver::1220bbbb', amountPerPeriod: '0.1' }],
+};
+const settlementTx = ({ streamId = 'b1.r1', legPeriods = 'r1:4', owner = 'receiver::1220bbbb', amount = '0.1000000000', admin = 'registrar::1220aaaa', actor = DELIVERY_OPERATOR } = {}) => ({
+  events: [
+    { ExercisedEvent: {
+      choice: 'SettlementFactory_SettleBatch', actingParties: [actor],
+      choiceArgument: { extraArgs: { meta: { values: { 'cantonstreams.dev/stream-id': streamId, 'cantonstreams.dev/leg-periods': legPeriods } } } },
+    } },
+    { CreatedEvent: { interfaceViews: [{ viewValue: { owner: 'payer::1220cccc', instrumentId: { admin, id: 'USDCx' }, amount: '0.3' } }] } },
+    { CreatedEvent: { interfaceViews: [{ viewValue: { owner, instrumentId: { admin, id: 'USDCx' }, amount } }] } },
+  ],
+});
+
+test('delivery is verified only when the operator settlement paid this leg the scheduled amount of this asset', () => {
+  const ok = deliveryOf(settlementTx(), deliveryStream, { operator: DELIVERY_OPERATOR, sequences: [4] });
+  assert.equal(ok.verified, true);
+  assert.deepEqual(ok.legs.r1, { receiver: 'receiver::1220bbbb', received: '0.1', expected: '0.1', periodsTagged: true, ok: true });
+  const cases = {
+    wrongAmount: [settlementTx({ amount: '0.09' }), 'leg_not_delivered:r1'],
+    wrongIssuer: [settlementTx({ admin: 'impostor::1220dddd' }), 'leg_not_delivered:r1'],
+    otherReceiver: [settlementTx({ owner: 'someone::1220eeee' }), 'leg_not_delivered:r1'],
+    otherStream: [settlementTx({ streamId: 'b2.r1' }), 'stream_id_mismatch'],
+    otherPeriod: [settlementTx({ legPeriods: 'r1:3' }), 'leg_not_delivered:r1'],
+    otherSubmitter: [settlementTx({ actor: 'someone::1220eeee' }), 'no_settlement_by_operator'],
+  };
+  for (const [name, [tx, reason]] of Object.entries(cases)) {
+    const result = deliveryOf(tx, deliveryStream, { operator: DELIVERY_OPERATOR, sequences: [4] });
+    assert.equal(result.verified, false, name);
+    assert.ok(result.reasons.includes(reason), `${name}: ${result.reasons}`);
+  }
+  assert.equal(toUnits('0.1'), 1_000_000_000n);
+  assert.equal(fromUnits(12_500_000_000n), '1.25');
+  assert.equal(toUnits('1.00000000001'), null);
+});
+
+test('every settled event carries the delivery result of its settlement', async () => {
+  const lifecycle = {
+    operator: DELIVERY_OPERATOR,
+    streams: [{ ...deliveryStream, events: [
+      { type: 'activated', at: '2026-01-01T00:00:00Z' },
+      { type: 'settled', sequence: 4, settlementId: 'upd-4', at: '2026-01-01T00:04:00Z' },
+      { type: 'settled', sequence: 5, settlementId: 'upd-5', at: '2026-01-01T00:05:00Z' },
+    ] }],
+  };
+  const calls = [];
+  const checks = await verifyDeliveries(lifecycle, {
+    call: async (path, body) => {
+      calls.push(body.updateId);
+      if (body.updateId === 'upd-5') return {};
+      return { update: { Transaction: { value: settlementTx() } } };
+    },
+  });
+  assert.deepEqual(calls, ['upd-4', 'upd-5']);
+  assert.equal(lifecycle.streams[0].events[1].delivery.verified, true);
+  assert.deepEqual(lifecycle.streams[0].events[2].delivery.reasons, ['settlement_not_found']);
+  assert.deepEqual(checks, { settlements: 2, verified: 1, failed: [{ streamId: 'b1.r1', settlementId: 'upd-5', reasons: ['settlement_not_found'] }] });
 });

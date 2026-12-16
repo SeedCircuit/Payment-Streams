@@ -453,12 +453,43 @@ evidence. The ledger export ties each update id to its stream and period; the
 public record confirms that the update exists, was accepted on time and
 involved those parties.
 
-`EVIDENCE_HTML=evidence.html` also writes a page for reviewers: the totals, the
-qualifying streams per featured app and asset, and for each stream its schedule
-and every payment with a link to the transaction (`EXPLORER_URL`, default
-`https://ccview.io/updates/`). It leaves out party ids and amounts.
+An approval record does not show that tokens moved, so the lifecycle export
+also reads every settlement from the operator's ledger (`VERIFY_DELIVERY`, on by
+default). A settlement is delivered when it is a `SettlementFactory_SettleBatch`
+the operator submitted for this stream and period, and the recipient received
+exactly the scheduled amount of the stream's asset from its issuer. A payment
+corroborated by an approval record counts only when its delivery is verified,
+and a payment whose delivery check failed never counts.
+
+`ASSETS_FILE` lists the supported assets with their issuer party (see
+`config/assets.example.json`). A stream counts only when its instrument id and
+issuer match an entry; matching the name alone is not enough.
+
+A report is a dry run, with `milestone.status` `dry_run` and never `passed`,
+when the window is shorter than 30 days, the targets are below 5 apps and 50
+streams, any integrator is marked `"test": true`, `ASSETS_FILE` is missing, or
+the Scan URL is not MainNet (`NETWORK` overrides the check).
+`milestone.evaluatedStatus` still shows what the run would have found.
+
+`EVIDENCE_HTML=evidence.html` writes a page for reviewers with the overall
+numbers, a breakdown by asset and by featured app, each qualifying stream with
+its asset, activation, schedule and payments, how each kind of evidence is
+verified, and the excluded streams by reason (internal or affiliate, not a
+featured app, unsupported asset, not active for the whole window, missed or
+late payments, incomplete evidence). `EVIDENCE_JSON=evidence.json` writes the
+same data as JSON, which the page also offers as a download. Both leave out
+party ids and amounts. Payment links (`EXPLORER_URL`, default
+`https://ccview.io/updates/`) appear only for apps marked
+`"publicEvidence": true` in the integrator registry, because an explorer shows
+the parties of a transaction; for the others the references are withheld and
+stay in the full report. The full report on stdout and the lifecycle export
+contain party ids and amounts: share them with reviewers privately.
 `node scripts/m4-evidence-page.mjs report.json integrators.json` rebuilds the
 page from a saved report.
+
+App activity records on Scan show that a payment went through Canton Payment
+Streams. They do not say which featured app uses it; that comes from the
+verified integrator registry.
 
 For a batch that should count, use a weekly period with five or six payments
 (35 to 42 days), fund the whole runway up front, and start the window once it
