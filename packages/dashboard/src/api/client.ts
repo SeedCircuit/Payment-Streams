@@ -1603,6 +1603,7 @@ export interface DistributionRecord {
   readonly ownSettledTotal?: string;
   readonly name?: string;
   readonly batchId?: string;
+  readonly kind?: 'stream';
   readonly replacedBy?: string;
   readonly replaces?: string;
 }
@@ -1618,6 +1619,7 @@ export interface CreateBatchStreamParams {
   }>;
   readonly idempotencyKey: string;
   readonly name?: string;
+  readonly kind?: 'stream';
 }
 
 export interface BatchMemberRef {

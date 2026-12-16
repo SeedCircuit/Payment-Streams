@@ -177,6 +177,7 @@ import {
   validateSelfServeDistribution,
   type DistributionRecordView,
   readBatchName,
+  readStreamLayout,
   sameSelfServeTerms,
 } from './distribution.js';
 import {
@@ -2364,6 +2365,7 @@ function withBatchName<T extends { streamId?: unknown; status?: unknown }>(
   if (typeof view.streamId !== 'string') return view;
   const batchId = batchIdOf(view.streamId);
   const name = distributionStore.name(batchId ?? view.streamId);
+  const kind = batchId ? distributionStore.layout(batchId) : undefined;
   const ids = siblings.map((sibling) => sibling.streamId).filter((id): id is string => typeof id === 'string');
   const derivedNext = batchId && view.status === 'DistributionCancelled' ? successorOf(view.streamId, ids) : undefined;
   const derivedPrevious = batchId
@@ -2380,6 +2382,7 @@ function withBatchName<T extends { streamId?: unknown; status?: unknown }>(
     ...view,
     ...(batchId ? { batchId } : {}),
     ...(name ? { name } : {}),
+    ...(kind ? { kind } : {}),
     ...(replacedBy ? { replacedBy } : {}),
     ...(replaces ? { replaces } : {}),
   };
@@ -2429,6 +2432,7 @@ async function createSelfServeDistribution(
     }
   });
   const name = readBatchName(body['name']);
+  const layout = readStreamLayout(body['kind'], plan.legs.length);
   const idempotencyKey = readIdempotencyKey(req, body);
   const batchId = idempotencyKey ? selfServeStreamId(caller, idempotencyKey) : crypto.randomUUID();
   const periodSeconds = Number(body['periodSeconds']);
@@ -2472,6 +2476,7 @@ async function createSelfServeDistribution(
         members: memberSummary(originals),
         ...(legacy ? { contractId: legacy.contractId } : {}),
         ...(storedName ? { name: storedName } : {}),
+        ...(distributionStore.layout(batchId) ? { kind: distributionStore.layout(batchId) } : {}),
       });
       return;
     }
@@ -2517,6 +2522,7 @@ async function createSelfServeDistribution(
     );
     distributionStore.recordCreate(caller, batchId, now);
     if (name) distributionStore.setName(batchId, name);
+    if (layout) distributionStore.setLayout(batchId, layout);
     res.status(201).json({
       ...result,
       batchId,
@@ -2528,6 +2534,7 @@ async function createSelfServeDistribution(
       })),
       periods: plan.periods,
       ...(name ? { name } : {}),
+      ...(layout ? { kind: layout } : {}),
     });
   });
 }

@@ -17,6 +17,8 @@ const ROUTE_LABELS: Readonly<Record<string, string>> = {
   '/': 'Dashboard',
   '/streams': 'Streams',
   '/create': 'Create Stream',
+  '/reserved/new': 'Create Stream',
+  '/v1/create': 'Create Stream',
   '/batch': 'Batch Create',
   '/inbox': 'Inbox',
   '/policies': 'Delegated Policies',
@@ -27,7 +29,7 @@ const ROUTE_LABELS: Readonly<Record<string, string>> = {
 
 function routeLabel(pathname: string): string {
   // Stream detail: `/streams/:sender/:streamId`
-  if (pathname.startsWith('/streams/')) return 'Stream Detail';
+  if (pathname.startsWith('/streams/') || pathname.startsWith('/reserved/')) return 'Stream Detail';
   return ROUTE_LABELS[pathname] ?? 'Canton Streams';
 }
 

@@ -11,6 +11,10 @@ export function parseMemberStreamId(
   return match ? { batchId: match[1]!, legId: match[2]! } : undefined;
 }
 
+export function isReservedStream(record: DistributionRecord): boolean {
+  return record.kind === 'stream' && isBatchMember(record);
+}
+
 export function isBatchMember(record: DistributionRecord): boolean {
   return typeof record.batchId === 'string' && record.batchId.length > 0;
 }

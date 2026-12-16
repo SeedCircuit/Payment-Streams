@@ -11,6 +11,8 @@ import {
   type FundBatchParams,
 } from '../lib/distributionWallet.js';
 import { useCantonClient } from './useCantonClient.js';
+import { useFeatures } from './useFeatures.js';
+import { effectiveStatus, isAuthorized } from '../lib/distributionSchedule.js';
 
 export function useDistributions(filter?: { streamId?: string; status?: DistributionStatus }) {
   const client = useCantonClient();
@@ -20,6 +22,28 @@ export function useDistributions(filter?: { streamId?: string; status?: Distribu
     enabled: !!client,
     refetchInterval: 15_000,
   });
+}
+
+export function awaitingYourAuthorization(records: readonly DistributionRecord[], party: string): DistributionRecord[] {
+  return records.filter(
+    (record) =>
+      record.viewerRole === 'recipient' &&
+      effectiveStatus(record) === 'AwaitingRecipients' &&
+      !record.replacedBy &&
+      record.legs.some((leg) => leg.receiver.owner === party && !isAuthorized(record, leg.receiver)),
+  );
+}
+
+export function useAwaitingAuthorization(party: string | null) {
+  const client = useCantonClient();
+  const features = useFeatures();
+  const query = useQuery({
+    queryKey: ['distributions', undefined],
+    queryFn: () => client!.listDistributions(undefined),
+    enabled: !!client && !!party && features.isEnabled('distributions'),
+    refetchInterval: 15_000,
+  });
+  return party && query.data ? awaitingYourAuthorization(query.data, party) : [];
 }
 
 export function useFundDistribution() {

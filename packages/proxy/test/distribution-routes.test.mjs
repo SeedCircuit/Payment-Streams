@@ -1513,3 +1513,38 @@ test('the shortest period is 5 minutes unless the deployment allows 1 minute', a
     await restartProxy();
   }
 });
+
+test('a stream is a one-recipient reservation that keeps its kind across a restart', async () => {
+  const payer = 'stream-payer::1220abcdef02';
+  const limit = proxyEnv.PROXY_DISTRIBUTION_DAILY_CREATE_LIMIT;
+  proxyEnv.PROXY_DISTRIBUTION_DAILY_CREATE_LIMIT = '100';
+  await restartProxy();
+  try {
+    const two = await call('POST', '/api/distributions', { party: payer, body: batch({ kind: 'stream' }) });
+    assert.equal(two.status, 400);
+    assert.match(two.body.error, /exactly one recipient/);
+    const unknown = await call('POST', '/api/distributions', { party: payer, body: batch({ kind: 'escrow' }) });
+    assert.equal(unknown.status, 400);
+    const single = batch({
+      kind: 'stream',
+      legs: [{ legId: 'x', receiver: { owner: ALICE }, rule: { type: 'fixed', amountPerPeriod: '0.25' } }],
+    });
+    const created = await call('POST', '/api/distributions', { party: payer, body: single, headers: { 'Idempotency-Key': 'stream-kind-1' } });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    assert.equal(created.body.kind, 'stream');
+    await restartProxy();
+    const replay = await call('POST', '/api/distributions', { party: payer, body: single, headers: { 'Idempotency-Key': 'stream-kind-1' } });
+    assert.equal(replay.status, 200);
+    assert.equal(replay.body.kind, 'stream');
+    const seen = await call('GET', '/api/distributions', { party: ALICE });
+    const mine = seen.body.filter((record) => record.batchId === created.body.batchId);
+    assert.equal(mine.length, 1);
+    assert.equal(mine[0].kind, 'stream');
+    const batchCreated = await call('POST', '/api/distributions', { party: payer, body: batch() });
+    const batchSeen = await call('GET', '/api/distributions', { party: payer });
+    assert.ok(batchSeen.body.filter((record) => record.batchId === batchCreated.body.batchId).every((record) => record.kind === undefined));
+  } finally {
+    proxyEnv.PROXY_DISTRIBUTION_DAILY_CREATE_LIMIT = limit;
+    await restartProxy();
+  }
+});

@@ -14,6 +14,7 @@ import { dirname } from 'node:path';
 interface StoreShape {
   activatedAt: Record<string, string>;
   names: Record<string, string>;
+  layouts: Record<string, 'stream'>;
   replacements: Record<string, string>;
   holds: Record<string, true>;
   settlements: Record<string, PendingSettlement>;
@@ -44,6 +45,7 @@ export class DistributionStore {
   private state: StoreShape = {
     activatedAt: {},
     names: {},
+    layouts: {},
     replacements: {},
     holds: {},
     settlements: {},
@@ -58,6 +60,7 @@ export class DistributionStore {
       this.state = {
         activatedAt: parsed.activatedAt ?? {},
         names: parsed.names ?? {},
+        layouts: parsed.layouts ?? {},
         replacements: parsed.replacements ?? {},
         holds: parsed.holds ?? {},
         settlements: parsed.settlements ?? {},
@@ -84,6 +87,16 @@ export class DistributionStore {
   setName(streamId: string, name: string): void {
     if (this.state.names[streamId] === name) return;
     this.state.names[streamId] = name;
+    this.persist();
+  }
+
+  layout(batchId: string): 'stream' | undefined {
+    return this.state.layouts[batchId];
+  }
+
+  setLayout(batchId: string, layout: 'stream'): void {
+    if (this.state.layouts[batchId] === layout) return;
+    this.state.layouts[batchId] = layout;
     this.persist();
   }
 

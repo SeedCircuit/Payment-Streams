@@ -1,0 +1,64 @@
+import { describe, expect, it } from 'vitest';
+import type { DistributionRecord } from '../api/client.js';
+import { isReservedStream } from './batchGroups.js';
+import { awaitingYourAuthorization } from '../hooks/useDistributions.js';
+import { streamBadge } from '../components/streams/ReservedStreamCard.js';
+
+const payer = 'payer::1220aaaa';
+const me = 'me::1220bbbb';
+const start = '2026-12-11T07:00:00.000Z';
+
+function stream(overrides: Partial<DistributionRecord> = {}): DistributionRecord {
+  return {
+    contractId: 'cid-1',
+    streamId: 's1.r1',
+    batchId: 's1',
+    kind: 'stream',
+    operator: 'operator::1220cccc',
+    payerAccount: { owner: payer, id: '' },
+    instrumentId: { admin: 'admin::1220dddd', id: 'Amulet' },
+    grossAmountPerPeriod: '1',
+    periodSeconds: 60,
+    startTime: start,
+    endTime: '2026-12-11T07:06:00.000Z',
+    legs: [{ legId: 'r1', receiver: { owner: me, id: '' }, rule: { type: 'fixed', amountPerPeriod: '1' } }],
+    fundingMode: 'EscrowFunding',
+    totalFunded: '6',
+    totalGrossSettled: '0',
+    settlementCount: 0,
+    recipientAuthorizations: [],
+    status: 'AwaitingRecipients',
+    viewerRole: 'recipient',
+    ...overrides,
+  } as DistributionRecord;
+}
+
+describe('reserved streams', () => {
+  it('are batch members marked as a stream', () => {
+    expect(isReservedStream(stream())).toBe(true);
+    expect(isReservedStream(stream({ kind: undefined }))).toBe(false);
+  });
+
+  it('show what the payer is waiting for, then scheduled, then active', () => {
+    const before = Date.parse(start) - 60_000;
+    expect(streamBadge(stream({ status: 'AwaitingFunding', totalFunded: '0' }), before)).toBe('Awaiting funding');
+    expect(streamBadge(stream(), before)).toBe('Awaiting recipient');
+    const authorized = stream({
+      status: 'DistributionActive',
+      recipientAuthorizations: [{ receiver: { owner: me, id: '' }, authorizationId: 'a' }],
+    });
+    expect(streamBadge(authorized, before)).toBe('Scheduled');
+    expect(streamBadge(authorized, Date.parse(start) + 1_000)).toBe('Active');
+  });
+
+  it('list only invitations this party still has to authorize', () => {
+    const waiting = stream();
+    const done = stream({
+      contractId: 'cid-2',
+      recipientAuthorizations: [{ receiver: { owner: me, id: '' }, authorizationId: 'a' }],
+    });
+    const asPayer = stream({ contractId: 'cid-3', viewerRole: 'payer' });
+    const replaced = stream({ contractId: 'cid-4', replacedBy: 's1.r1-2' });
+    expect(awaitingYourAuthorization([waiting, done, asPayer, replaced], me).map((r) => r.contractId)).toEqual(['cid-1']);
+  });
+});

@@ -65,6 +65,18 @@ labels the batch for the payer and its recipients, for example
 "December engineering payroll". The proxy keeps it in its state file, not on
 the ledger.
 
+### Single-recipient streams
+
+`kind: "stream"` creates a stream to one recipient on the same model: the payer
+reserves the total in its own wallet, the recipient authorizes receipt once, and
+the operator pays each period. It answers `400` unless there is exactly one leg.
+The proxy keeps the kind in its state file and returns `kind: "stream"` on the
+record, so the dashboard lists it under Streams rather than Batch streams. A
+stream is managed with the same routes as a batch: fund it with
+`/api/batches/:batchId/prepare-funding`, pause or resume its one recipient, and
+stop it with `/api/batches/:batchId/cancel`. The dashboard's "Create a stream"
+uses this by default and keeps "approve each payment" as an alternative.
+
 Limits answer `429` with a `reason`:
 
 | Reason | Limit | Env var | Default |

@@ -20,6 +20,8 @@ import { ExecutorStatusPage } from './pages/ExecutorStatusPage.js';
 import { DistributionsPage } from './pages/DistributionsPage.js';
 import { CreateBatchStreamPage } from './pages/CreateBatchStreamPage.js';
 import { BatchInvitePage } from './pages/BatchInvitePage.js';
+import { CreateReservedStreamPage } from './pages/CreateReservedStreamPage.js';
+import { ReservedStreamPage } from './pages/ReservedStreamPage.js';
 import { NotFoundPage } from './pages/NotFoundPage.js';
 import { FeatureGate } from './components/common/FeatureGate.js';
 
@@ -30,10 +32,12 @@ export function AppRoutes() {
         <Route path="/" element={<DashboardPage />} />
         <Route path="/streams" element={<FeatureGate feature="v2" fallbackTo="/v1/streams"><StreamsPage /></FeatureGate>} />
         <Route path="/streams/:sender/:streamId" element={<FeatureGate feature="v2" fallbackTo="/v1/streams"><StreamDetailPage /></FeatureGate>} />
-        <Route path="/create" element={<FeatureGate feature="v2" fallbackTo="/v1/create"><CreateStreamPage /></FeatureGate>} />
+        <Route path="/create" element={<FeatureGate feature="v2" fallbackTo="/reserved/new"><CreateStreamPage /></FeatureGate>} />
         <Route path="/v1/streams" element={<FeatureGate feature="v1"><V1StreamsPage /></FeatureGate>} />
         <Route path="/v1/streams/:id" element={<FeatureGate feature="v1"><V1StreamDetailPage /></FeatureGate>} />
         <Route path="/v1/create" element={<FeatureGate feature="v1"><CreateStreamV1Page /></FeatureGate>} />
+        <Route path="/reserved/new" element={<FeatureGate feature="distributions" fallbackTo="/v1/create"><CreateReservedStreamPage /></FeatureGate>} />
+        <Route path="/reserved/:batchId" element={<FeatureGate feature="distributions"><ReservedStreamPage /></FeatureGate>} />
         <Route path="/v1/escrows" element={<FeatureGate feature="vault"><EscrowsPage /></FeatureGate>} />
         <Route path="/v1/escrows/create" element={<FeatureGate feature="vault"><CreateEscrowPage /></FeatureGate>} />
         <Route path="/v1/escrows/:id" element={<FeatureGate feature="vault"><EscrowDetailPage /></FeatureGate>} />

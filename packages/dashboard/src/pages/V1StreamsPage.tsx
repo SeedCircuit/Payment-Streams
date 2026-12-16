@@ -6,12 +6,37 @@
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router';
 import { Zap, Search, ArrowUpRight, ArrowDownLeft } from 'lucide-react';
+import Decimal from 'decimal.js';
 import { useStreamsV1 } from '../hooks/useStreams.js';
+import { useDistributions } from '../hooks/useDistributions.js';
+import { useFeatures } from '../hooks/useFeatures.js';
 import { useAuth } from '../store/auth.js';
 import { LaneSwitch } from '../components/streams/LaneSwitch.js';
 import { Skeleton, ErrorState, PageHeader } from '../components/common/index.js';
-import { fmtAsset, assetOfView, displayName } from '../lib/format.js';
-import type { V1StreamView } from '../api/client.js';
+import { fmtAsset, assetOfView, displayName, fmtAmount, instrumentLabel } from '../lib/format.js';
+import { isReservedStream, memberAmount } from '../lib/batchGroups.js';
+import { cadence, scheduledPeriods } from '../lib/distributionSchedule.js';
+import { streamBadge } from '../components/streams/ReservedStreamCard.js';
+import type { DistributionRecord, V1StreamView } from '../api/client.js';
+
+type StreamRow =
+  | { readonly kind: 'direct'; readonly key: string; readonly at: number; readonly parties: string; readonly view: V1StreamView }
+  | { readonly kind: 'reserved'; readonly key: string; readonly at: number; readonly parties: string; readonly record: DistributionRecord };
+
+function reservedRows(records: readonly DistributionRecord[]): StreamRow[] {
+  const current = new Map<string, DistributionRecord>();
+  for (const record of records) {
+    if (!isReservedStream(record) || record.replacedBy) continue;
+    current.set(record.batchId!, record);
+  }
+  return [...current.values()].map((record) => ({
+    kind: 'reserved',
+    key: `reserved-${record.batchId}`,
+    at: Date.parse(record.startTime) || 0,
+    parties: `${record.payerAccount.owner} ${record.legs.map((leg) => leg.receiver.owner).join(' ')} ${record.name ?? ''}`,
+    record,
+  }));
+}
 
 type DateRange = 'all' | 'today' | '7d' | '30d';
 
@@ -51,30 +76,37 @@ export function V1StreamsPage() {
   const [search, setSearch] = useState('');
   const [range, setRange] = useState<DateRange>('all');
   const streamsQ = useStreamsV1();
+  const features = useFeatures();
+  const reservedOn = features.isEnabled('distributions');
+  const distributions = useDistributions();
+  const createRoute = reservedOn ? '/reserved/new' : '/v1/create';
 
-  // Newest first (by createdAt), filtered by the search box and the date preset.
-  const visible = useMemo<V1StreamView[]>(() => {
+  const visible = useMemo<StreamRow[]>(() => {
     const q = search.trim().toLowerCase();
     const cutoff = rangeCutoff(range);
-    return (streamsQ.data ?? [])
-      .filter(
-        (s) =>
-          !q ||
-          `${s.agreement.payerParty} ${s.agreement.recipientParty}`.toLowerCase().includes(q),
-      )
-      .filter((s) => cutoff === 0 || createdMs(s) >= cutoff)
-      .sort((a, b) => createdMs(b) - createdMs(a));
-  }, [streamsQ.data, search, range]);
+    const direct: StreamRow[] = (streamsQ.data ?? []).map((view) => ({
+      kind: 'direct',
+      key: view.agreement.agreementId,
+      at: createdMs(view),
+      parties: `${view.agreement.payerParty} ${view.agreement.recipientParty}`,
+      view,
+    }));
+    const reserved = reservedOn ? reservedRows(distributions.data ?? []) : [];
+    return [...direct, ...reserved]
+      .filter((row) => !q || row.parties.toLowerCase().includes(q))
+      .filter((row) => cutoff === 0 || row.at >= cutoff)
+      .sort((a, b) => b.at - a.at);
+  }, [streamsQ.data, distributions.data, reservedOn, search, range]);
 
   return (
     <div style={{ paddingTop: 28 }}>
       <PageHeader
         title="Streams"
-        subtitle="Recurring payments sent straight from your wallet each period."
+        subtitle="Recurring payments to and from your wallet."
         actions={
           <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
             <LaneSwitch lane="v1" kind="streams" />
-            <Link to="/v1/create" className="btn btn-primary">
+            <Link to={createRoute} className="btn btn-primary">
               <Zap size={14} /> New stream
             </Link>
           </div>
@@ -128,7 +160,7 @@ export function V1StreamsPage() {
       {streamsQ.data && visible.length === 0 && !streamsQ.isPending && (
         <div className="card" style={{ padding: 36, textAlign: 'center' }}>
           <p style={{ margin: '0 0 14px', color: 'var(--fg-3)', fontSize: 13 }}>No streams yet.</p>
-          <Link to="/v1/create" className="btn btn-primary" style={{ display: 'inline-flex' }}>
+          <Link to={createRoute} className="btn btn-primary" style={{ display: 'inline-flex' }}>
             <Zap size={14} /> Create your first stream
           </Link>
         </div>
@@ -136,9 +168,13 @@ export function V1StreamsPage() {
 
       {visible.length > 0 && (
         <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
-          {visible.map((s, i) => (
-            <V1Row key={s.agreement.agreementId} view={s} party={party} last={i === visible.length - 1} />
-          ))}
+          {visible.map((row, i) =>
+            row.kind === 'direct' ? (
+              <V1Row key={row.key} view={row.view} party={party} last={i === visible.length - 1} />
+            ) : (
+              <ReservedRow key={row.key} record={row.record} party={party} last={i === visible.length - 1} />
+            ),
+          )}
         </div>
       )}
     </div>
@@ -181,7 +217,7 @@ function V1Row({
             {outgoing ? 'To ' : 'From '}{displayName(counterparty)}
           </div>
           <span style={{ fontSize: 11, color: 'var(--fg-4)' }}>
-            {agreement.status === 'stopped' ? 'stopped' : 'active'}
+            {agreement.status === 'stopped' ? 'Stopped' : 'Active'} · approve each payment
           </span>
         </div>
       </div>
@@ -196,6 +232,69 @@ function V1Row({
       <div>
         <span className="badge accent" style={{ fontSize: 11 }}>
           {state.cycles} {state.cycles === 1 ? 'payment' : 'payments'}
+        </span>
+      </div>
+
+      <ArrowUpRight size={14} style={{ color: 'var(--fg-4)' }} />
+    </Link>
+  );
+}
+
+function ReservedRow({
+  record,
+  party,
+  last,
+}: {
+  readonly record: DistributionRecord;
+  readonly party: string | null;
+  readonly last: boolean;
+}) {
+  const outgoing = party != null && record.payerAccount.owner === party && record.viewerRole !== 'recipient';
+  const counterparty = outgoing ? record.legs[0]?.receiver.owner ?? '' : record.payerAccount.owner;
+  const unit = instrumentLabel(record.instrumentId.id);
+  const amount = outgoing ? memberAmount(record) : new Decimal(record.ownAmountPerPeriod ?? 0);
+  const scheduled = scheduledPeriods(record);
+  const badge = streamBadge(record, Date.now());
+  const needsAction =
+    (outgoing && (badge === 'Awaiting funding' || badge === 'Awaiting recipient')) ||
+    (!outgoing && badge === 'Awaiting recipient');
+
+  return (
+    <Link
+      to={`/reserved/${encodeURIComponent(record.batchId!)}`}
+      style={{
+        display: 'grid', gridTemplateColumns: '1.6fr 1.2fr 1fr auto', alignItems: 'center', gap: 14,
+        padding: '14px 18px', textDecoration: 'none', color: 'inherit',
+        borderBottom: last ? 'none' : '1px solid var(--line)',
+      }}
+    >
+      <div style={{ minWidth: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
+        {outgoing ? (
+          <ArrowUpRight size={15} style={{ color: 'var(--warn)', flexShrink: 0 }} />
+        ) : (
+          <ArrowDownLeft size={15} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+        )}
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: 13.5, color: 'var(--fg)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={counterparty}>
+            {record.name ?? `${outgoing ? 'To' : 'From'} ${displayName(counterparty)}`}
+          </div>
+          <span style={{ fontSize: 11, color: needsAction ? 'var(--warn)' : 'var(--fg-4)' }}>
+            {outgoing && badge === 'Awaiting recipient' ? 'Waiting for recipient' : !outgoing && badge === 'Awaiting recipient' ? 'Authorize to start' : badge} · reserved
+          </span>
+        </div>
+      </div>
+
+      <div>
+        <span style={{ fontSize: 13, color: 'var(--fg)' }}>
+          {fmtAmount(amount.toFixed())} {unit}
+        </span>
+        <span style={{ display: 'block', fontSize: 10.5, color: 'var(--fg-4)' }}>{cadence(record.periodSeconds).toLowerCase()}</span>
+      </div>
+
+      <div>
+        <span className="badge accent" style={{ fontSize: 11 }}>
+          {record.settlementCount}
+          {scheduled !== undefined ? ` of ${scheduled}` : ''} {scheduled === 1 ? 'payment' : 'payments'}
         </span>
       </div>
 

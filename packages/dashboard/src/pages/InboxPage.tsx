@@ -26,7 +26,9 @@ import { PartyChip } from '../components/primitives/PartyChip.js';
 import { WalletApprovalControl } from '../components/streams/WalletApprovalControl.js';
 import { fmtCc, fmtAmount, displayName, instrumentLabel } from '../lib/format.js';
 import type { Stream } from '@canton-streams/sdk/browser';
-import type { V1ReceivedPendingOffer, V1ReceivedTransfer } from '../api/client.js';
+import type { DistributionRecord, V1ReceivedPendingOffer, V1ReceivedTransfer } from '../api/client.js';
+import { useAwaitingAuthorization } from '../hooks/useDistributions.js';
+import { cadence, scheduledPeriods } from '../lib/distributionSchedule.js';
 
 export function InboxPage() {
   const { party, isAuthenticated } = useAuth();
@@ -39,6 +41,7 @@ export function InboxPage() {
   const receivedQ = useReceivedV1();
   const pending = receivedQ.data?.pending ?? [];
   const received = receivedQ.data?.received ?? [];
+  const invitations = useAwaitingAuthorization(party);
 
   if (!isAuthenticated) {
     return (
@@ -60,7 +63,8 @@ export function InboxPage() {
     !incomingQ.isPending &&
     incomingCount === 0 &&
     pending.length === 0 &&
-    received.length === 0;
+    received.length === 0 &&
+    invitations.length === 0;
 
   return (
     <div style={{ paddingTop: 28 }}>
@@ -68,13 +72,24 @@ export function InboxPage() {
         title="Incoming"
         subtitle="Streams and transfers where you are the recipient"
         actions={
-          <Link to="/create" className="btn btn-primary">
+          <Link to="/reserved/new" className="btn btn-primary">
             <ArrowUpRight size={14} /> New stream
           </Link>
         }
       />
 
       {(incomingQ.isPending || receivedQ.isPending) && <Skeleton.Row count={3} height={120} />}
+
+      {invitations.length > 0 && (
+        <div style={{ marginBottom: 18 }}>
+          <SectionHeader title="Waiting for you to authorize" count={invitations.length} />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {invitations.map((record) => (
+              <InvitationCard key={record.contractId} record={record} />
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Incoming streams first — the recurring payments set up to you. */}
       {incomingCount > 0 && (
@@ -430,3 +445,31 @@ function ReceivedTransferRow({ transfer }: { readonly transfer: V1ReceivedTransf
 const cardStyle: CSSProperties = {
   padding: 16,
 };
+
+function InvitationCard({ record }: { readonly record: DistributionRecord }) {
+  const unit = instrumentLabel(record.instrumentId.id);
+  const scheduled = scheduledPeriods(record);
+  return (
+    <div
+      className="card"
+      style={{ padding: '14px 18px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 14, flexWrap: 'wrap' }}
+    >
+      <div style={{ minWidth: 0 }}>
+        <div style={{ fontSize: 13.5, color: 'var(--fg)' }} title={record.payerAccount.owner}>
+          {record.name ?? `From ${displayName(record.payerAccount.owner)}`}
+        </div>
+        <div style={{ fontSize: 12, color: 'var(--fg-3)', marginTop: 3 }}>
+          {record.name && `From ${displayName(record.payerAccount.owner)} · `}
+          <span className="mono" style={{ color: 'var(--fg-2)' }}>
+            {fmtAmount(record.ownAmountPerPeriod ?? '0')} {unit}
+          </span>{' '}
+          {cadence(record.periodSeconds).toLowerCase()}
+          {scheduled !== undefined && ` · ${scheduled} payments`}
+        </div>
+      </div>
+      <Link to={`/distributions/invite/${encodeURIComponent(record.streamId)}`} className="btn btn-primary btn-sm">
+        Review and authorize
+      </Link>
+    </div>
+  );
+}

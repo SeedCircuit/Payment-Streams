@@ -27,7 +27,7 @@ import {
   statusLabel,
   suggestedFundingDeadline,
 } from '../lib/distributionSchedule.js';
-import { groupDistributions } from '../lib/batchGroups.js';
+import { groupDistributions, isReservedStream } from '../lib/batchGroups.js';
 import {
   FundingBalance,
   Metric,
@@ -85,7 +85,7 @@ export function DistributionsPage() {
   } | null>(null);
   const [autoFundBatch, setAutoFundBatch] = useState<string | null>(null);
 
-  const records = distributions.data ?? [];
+  const records = (distributions.data ?? []).filter((record) => !isReservedStream(record));
   const isPayerRecord = (record: DistributionRecord) =>
     record.payerAccount.owner === party && record.viewerRole !== 'recipient';
   const items = useMemo(() => groupDistributions(records, isPayerRecord), [records, party]);

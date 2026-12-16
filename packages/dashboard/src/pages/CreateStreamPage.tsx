@@ -17,7 +17,7 @@ export function CreateStreamPage() {
   // The custody (allocation) lane submits a canton-streams contract through the
   // connected wallet's participant. A custodial wallet (Loop) can't run our
   // DAR, so that create would hang — route it to direct delivery instead.
-  if (!canCreateCustodyStream) return <Navigate to="/v1/create" replace />;
+  if (!canCreateCustodyStream) return <Navigate to="/reserved/new" replace />;
   return (
     <div style={{ paddingTop: 28 }}>
       <PageHeader

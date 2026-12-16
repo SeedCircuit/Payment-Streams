@@ -901,6 +901,17 @@ export function projectDistributionFor(
 
 export const BATCH_NAME_MAX_LENGTH = 80;
 
+export function readStreamLayout(value: unknown, legCount: number): 'stream' | undefined {
+  if (value === undefined || value === null || value === 'batch') return undefined;
+  if (value !== 'stream') {
+    throw new AuthError(400, 'invalid_batch_stream', 'kind must be stream or batch');
+  }
+  if (legCount !== 1) {
+    throw new AuthError(400, 'invalid_batch_stream', 'A stream pays exactly one recipient; use a batch stream for more');
+  }
+  return 'stream';
+}
+
 export function readBatchName(value: unknown): string | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== 'string') {

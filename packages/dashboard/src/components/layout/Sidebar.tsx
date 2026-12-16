@@ -12,6 +12,7 @@ import { Copyable } from '../primitives/Copyable.js';
 import { useAuth } from '../../store/auth.js';
 import { useFeatures, type ProxyFeature } from '../../hooks/useFeatures.js';
 import { useStreamsV1 } from '../../hooks/useStreams.js';
+import { useAwaitingAuthorization } from '../../hooks/useDistributions.js';
 
 interface NavItem {
   readonly route: string;
@@ -50,10 +51,11 @@ export function Sidebar() {
   // incoming stream, matching what the Inbox lists. Open offers awaiting
   // acceptance are highlighted inside the Inbox.
   const v1 = useStreamsV1();
+  const invitations = useAwaitingAuthorization(auth.party);
   const pendingCount = auth.party
     ? (v1.data ?? []).filter(
         (s) => s.agreement.recipientParty === auth.party && s.agreement.status !== 'stopped',
-      ).length
+      ).length + invitations.length
     : 0;
 
   return (
@@ -112,6 +114,7 @@ export function Sidebar() {
               (navItem.route === '/streams' &&
                 (p.startsWith('/streams/') ||
                   p.startsWith('/v1/streams') ||
+                  p.startsWith('/reserved/') ||
                   p === '/create' ||
                   p.startsWith('/v1/create')));
             const badge =

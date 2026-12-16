@@ -48,22 +48,28 @@ export function BatchInvitePage() {
         <PageHeader title="Payment invitation" />
         <div className="card" style={{ padding: 24, fontSize: 13, lineHeight: 1.6, color: 'var(--fg-2)' }}>
           This invitation is not addressed to the wallet you signed in with. Sign in with the wallet
-          the payer added to the batch, or ask the payer for a new link.
+          the payer is paying, or ask the payer for a new link.
         </div>
       </div>
     );
   }
+
+  const isStream = record.kind === 'stream' && Boolean(record.batchId);
+  const ownPage = isStream
+    ? `/reserved/${encodeURIComponent(record.batchId!)}`
+    : `/distributions?stream=${encodeURIComponent(record.batchId ?? record.streamId)}`;
 
   if (record.viewerRole !== 'recipient') {
     return (
       <div style={{ paddingTop: 28, maxWidth: 640 }}>
         <PageHeader title="Payment invitation" />
         <div className="card" style={{ padding: 24, fontSize: 13, lineHeight: 1.6, color: 'var(--fg-2)' }}>
-          This is the invite link for your own batch stream. Send it to the recipients you added;
-          each of them opens it with their own wallet.
+          {isStream
+            ? 'This is the link for your own stream. Send it to the recipient; they open it with their own wallet.'
+            : 'This is the invite link for your own batch stream. Send it to the recipients you added; each of them opens it with their own wallet.'}
           <div style={{ marginTop: 14 }}>
-            <button className="btn btn-secondary" onClick={() => navigate(`/distributions?stream=${encodeURIComponent(record.batchId ?? record.streamId)}`)}>
-              Open the batch stream
+            <button className="btn btn-secondary" onClick={() => navigate(ownPage)}>
+              {isStream ? 'Open the stream' : 'Open the batch stream'}
             </button>
           </div>
         </div>
@@ -179,7 +185,7 @@ export function BatchInvitePage() {
             {isMember ? (
               <div style={{ marginTop: 6, color: 'var(--fg-3)' }}>
                 Payments start as soon as you authorize; periods already due are paid in catch-up
-                while the funding lasts. You do not wait for anyone else in the batch.
+                while the funding lasts.{isStream ? '' : ' You do not wait for anyone else in the batch.'}
               </div>
             ) : (
               <div style={{ marginTop: 6, color: 'var(--fg-3)' }}>
@@ -216,8 +222,8 @@ export function BatchInvitePage() {
         )}
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button className="btn btn-secondary" onClick={() => navigate('/distributions')}>
-            View my batch streams
+          <button className="btn btn-secondary" onClick={() => navigate(isStream ? ownPage : '/distributions')}>
+            {isStream ? 'View this stream' : 'View my batch streams'}
           </button>
           {replacedBy && (
             <button
