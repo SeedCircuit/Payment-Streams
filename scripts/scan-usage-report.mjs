@@ -42,7 +42,7 @@
  *   EXCLUDE_PARTIES=affiliates.json       JSON array of party ids (grantee/affiliates)
  *   META_KEY / APP_META_KEY / INTEGRATOR_META_KEY / REF_PATTERN overrides
  *   QUALIFY_DAYS=30 MAX_GAP_FACTOR=1.5 WINDOW_START WINDOW_END TARGET_APPS=5 TARGET_STREAMS=50
- *   LIFECYCLE_FILE=lifecycle.json SETTLE_GRACE_SECONDS=86400 MIGRATION_ID MAX_PAGES=2000
+ *   LIFECYCLE_FILE=lifecycle.json SETTLE_GRACE_SECONDS=86400 MIGRATION_ID MAX_PAGES=2000 PAGE_SIZE=100
  */
 
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
@@ -58,6 +58,7 @@ const INTEGRATOR_META_KEY = env('INTEGRATOR_META_KEY', 'cantonstreams.dev/integr
 const AGREEMENT_META_KEY = env('AGREEMENT_META_KEY', 'cantonstreams.dev/agreement');
 const REF_PATTERN = new RegExp(env('REF_PATTERN', ':cycle-\\d+$'));
 const MAX_PAGES = Number(env('MAX_PAGES', '2000'));
+const PAGE_SIZE = Math.min(100, Math.max(1, Number(env('PAGE_SIZE', '100')) || 100));
 const STATE_FILE = env('STATE_FILE');
 const LIFECYCLE_FILE = env('LIFECYCLE_FILE');
 const QUALIFY_DAYS = Number(env('QUALIFY_DAYS', '30'));
@@ -1211,7 +1212,7 @@ async function main() {
   // -------------------------------------------------------------------------
 
   async function page(after) {
-    const body = { page_size: 200, daml_value_encoding: 'compact_json' };
+    const body = { page_size: PAGE_SIZE, daml_value_encoding: 'compact_json' };
     if (after) body.after = after;
     const res = await fetch(`${SCAN}/api/scan/v2/updates`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
