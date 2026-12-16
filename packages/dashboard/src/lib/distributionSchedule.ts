@@ -82,11 +82,14 @@ export function nextPayment(record: DistributionRecord): { at: Date; sequence: n
   const scheduled = scheduledPeriods(record);
   const sequence = record.settlementCount + 1;
   if (scheduled !== undefined && sequence > scheduled) return undefined;
-  if (new Decimal(record.totalFunded ?? 0).lte(record.totalGrossSettled ?? 0)) return undefined;
+  if (record.totalFunded === undefined) {
+    if (sequence > fundedPeriods(record)) return undefined;
+  } else if (new Decimal(record.totalFunded).lte(record.totalGrossSettled ?? 0)) return undefined;
   return { at: new Date(Date.parse(record.startTime) + sequence * record.periodSeconds * 1000), sequence };
 }
 
 export function fundedPeriods(record: DistributionRecord): number {
+  if (record.fundedPeriods !== undefined) return record.fundedPeriods;
   if (!record.grossAmountPerPeriod || !record.totalFunded) return 0;
   return new Decimal(record.totalFunded).div(record.grossAmountPerPeriod).ceil().toNumber();
 }

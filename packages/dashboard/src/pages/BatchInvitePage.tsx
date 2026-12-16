@@ -11,8 +11,8 @@ import { useAuth } from '../store/auth.js';
 import { displayName, fmtAmount, instrumentLabel } from '../lib/format.js';
 import { ErrorState, PageHeader, Skeleton } from '../components/common/index.js';
 import { StatusBadge } from '../components/primitives/StatusBadge.js';
-import { cadence, effectiveStatus, scheduledPeriods, statusLabel } from '../lib/distributionSchedule.js';
-import { MEMBER_STATUS_LABEL, memberStatus } from '../lib/batchGroups.js';
+import { cadence, effectiveStatus, fundedPeriods, scheduledPeriods, statusLabel } from '../lib/distributionSchedule.js';
+import { authorizedMessage, memberStatus, memberStatusLabel } from '../lib/batchGroups.js';
 
 function formatWhen(value: string): string {
   return new Date(value).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
@@ -101,7 +101,7 @@ export function BatchInvitePage() {
         setMessage(
           result.confirmation === 'confirmed'
             ? isMember
-              ? 'Receipt authorized. Your payments start now; periods already due are paid in catch-up while the funding lasts.'
+              ? authorizedMessage(record, Date.now())
               : 'Receipt authorized. Payments start once every recipient has authorized.'
             : 'Your wallet accepted the authorization but did not confirm it yet. Do not authorize again; this page updates shortly.',
         );
@@ -130,15 +130,28 @@ export function BatchInvitePage() {
             </div>
             {scheduled !== undefined && (
               <div style={{ fontSize: 13, color: 'var(--fg-2)', marginTop: 6 }}>
-                Total expected:{' '}
+                Total scheduled:{' '}
                 <span className="mono" style={{ color: 'var(--fg)' }}>
                   {fmtAmount(new Decimal(record.ownAmountPerPeriod ?? '0').times(scheduled).toFixed())} {unit}
                 </span>
               </div>
             )}
+            {scheduled !== undefined && fundedPeriods(record) > 0 && (
+              <div
+                style={{
+                  fontSize: 12,
+                  marginTop: 4,
+                  color: fundedPeriods(record) < scheduled ? 'var(--warn)' : 'var(--fg-3)',
+                }}
+              >
+                {fundedPeriods(record) < scheduled
+                  ? `Only ${fundedPeriods(record)} of ${scheduled} payments are reserved by the payer`
+                  : `All ${scheduled} payments are reserved by the payer`}
+              </div>
+            )}
           </div>
           {isMember ? (
-            <StatusBadge status={MEMBER_STATUS_LABEL[memberStatus(record)]} />
+            <StatusBadge status={memberStatusLabel(record, Date.now())} />
           ) : (
             <StatusBadge status={statusLabel(effectiveStatus(record))} />
           )}

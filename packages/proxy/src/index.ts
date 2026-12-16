@@ -2454,6 +2454,7 @@ async function createSelfServeDistribution(
         throw new AuthError(409, 'batch_stream_conflict', 'Idempotency-Key is already in use');
       }
       const storedName = distributionStore.name(batchId);
+      const storedLayout = distributionStore.layout(batchId);
       const combined = legacy ?? { ...sample, legs: originals.map((record) => record.legs[0]!) };
       const sameTerms = sameSelfServeTerms(combined, {
         instrumentId,
@@ -2462,21 +2463,30 @@ async function createSelfServeDistribution(
         endTime,
         legs: plan.legs,
       });
-      if (!sameTerms || (name !== undefined && storedName !== undefined && name !== storedName)) {
+      if (
+        !sameTerms ||
+        (name !== undefined && storedName !== undefined && name !== storedName) ||
+        (storedLayout !== undefined && storedLayout !== layout) ||
+        (layout !== undefined && legacy !== undefined)
+      ) {
         throw new AuthError(
           409,
           'idempotency_key_reused',
           'This Idempotency-Key was already used for a batch stream with different terms; use a new key',
         );
       }
+      if (name !== undefined && storedName === undefined) distributionStore.setName(batchId, name);
+      if (layout !== undefined && storedLayout === undefined) distributionStore.setLayout(batchId, layout);
+      const restoredName = distributionStore.name(batchId);
+      const restoredLayout = distributionStore.layout(batchId);
       res.status(200).json({
         batchId,
         streamId: batchId,
         existing: true,
         members: memberSummary(originals),
         ...(legacy ? { contractId: legacy.contractId } : {}),
-        ...(storedName ? { name: storedName } : {}),
-        ...(distributionStore.layout(batchId) ? { kind: distributionStore.layout(batchId) } : {}),
+        ...(restoredName ? { name: restoredName } : {}),
+        ...(restoredLayout ? { kind: restoredLayout } : {}),
       });
       return;
     }
@@ -2503,6 +2513,8 @@ async function createSelfServeDistribution(
         'This deployment has reached its daily limit for new batch streams; try again later',
       );
     }
+    if (name) distributionStore.setName(batchId, name);
+    distributionStore.setLayout(batchId, layout);
     const result = await createDistributionsViaJson(
       plan.legs.map((leg) => ({
         streamId: memberStreamId(batchId, leg.legId),
@@ -2521,8 +2533,6 @@ async function createSelfServeDistribution(
       `batch-create-${batchId}`,
     );
     distributionStore.recordCreate(caller, batchId, now);
-    if (name) distributionStore.setName(batchId, name);
-    if (layout) distributionStore.setLayout(batchId, layout);
     res.status(201).json({
       ...result,
       batchId,
@@ -3187,6 +3197,13 @@ app.post('/api/batches/:batchId/prepare-funding', async (req, res) => {
     const periods = body['periods'] === undefined ? scheduled : Number(body['periods']);
     if (!Number.isSafeInteger(periods) || periods < 1 || (scheduled > 0 && periods > scheduled)) {
       throw new AuthError(400, 'invalid_distribution_funding', `periods must be a whole number from 1 to ${scheduled}`);
+    }
+    if (scheduled > 0 && periods !== scheduled) {
+      throw new AuthError(
+        400,
+        'full_funding_required',
+        `Reserve the whole schedule: all ${scheduled} payments must be funded up front`,
+      );
     }
     const requestedAt = optionalDate(body['requestedAt'], 'requestedAt') ?? new Date();
     const settlementDeadline = requireDate(body['settlementDeadline'], 'settlementDeadline');

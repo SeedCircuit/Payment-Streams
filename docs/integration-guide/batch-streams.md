@@ -32,7 +32,12 @@ each period. The dashboard's running "due so far" figure is an estimate.
 
 Periods that fall due before a recipient authorizes are paid to it in catch-up
 once it does, as long as that happens before the funding deadline. A batch is
-funded once; to pay more periods, create a new batch.
+funded once, for its whole schedule: `prepare-funding` answers
+`400 full_funding_required` for fewer periods than scheduled, so what a
+recipient is shown as scheduled is also reserved. Recipients see
+`fundedPeriods` on their own view. To pay more periods, create a new batch.
+A stream has at most 80 payments by default, so per-minute periods suit
+testing; for streams that run for weeks or months, pay daily or weekly.
 
 Batches created before per-recipient streams are a single record with every
 recipient on it. They keep the old behaviour: they activate only when everyone
@@ -50,7 +55,9 @@ A signed-in payer can create a batch stream for itself. The proxy:
 - requires a period of at least 5 minutes (`PROXY_BATCH_MIN_PERIOD_SECONDS`, never
   below 60; build the dashboard with the same `VITE_BATCH_MIN_PERIOD_SECONDS`) and at
   most 31 days, a start no more than 5 minutes in the
-  past, and an end that is a whole number of periods (1 to 52) after the start;
+  past, and an end that is a whole number of periods after the start, from 1 to
+  80 (`PROXY_BATCH_MAX_PERIODS`; build the dashboard with the same
+  `VITE_BATCH_MAX_PERIODS`);
 - forces allocation-backed funding;
 - accepts only assets with a configured distribution registry.
 
@@ -70,8 +77,12 @@ the ledger.
 `kind: "stream"` creates a stream to one recipient on the same model: the payer
 reserves the total in its own wallet, the recipient authorizes receipt once, and
 the operator pays each period. It answers `400` unless there is exactly one leg.
-The proxy keeps the kind in its state file and returns `kind: "stream"` on the
-record, so the dashboard lists it under Streams rather than Batch streams. A
+The proxy keeps the kind in its state file, written before the ledger create,
+and returns `kind: "stream"` on the record, so the dashboard lists it under
+Streams rather than Batch streams. Repeating the create with the same
+`Idempotency-Key` restores a kind missing from the state file, and answers
+`409 idempotency_key_reused` if the kind differs. Back up the state file with
+the proxy: it also holds names, activation times and open incidents. A
 stream is managed with the same routes as a batch: fund it with
 `/api/batches/:batchId/prepare-funding`, pause or resume its one recipient, and
 stop it with `/api/batches/:batchId/cancel`. The dashboard's "Create a stream"
@@ -217,7 +228,13 @@ payer's reservation is consumed (the payment is then recorded), when the
 operator reports a rejected submission with
 `POST /api/batches/:batchId/settlement-rejected`, or once
 `PROXY_SETTLEMENT_SUBMISSION_WINDOW_SECONDS` (default 600) has passed, longer
-than a submitted transaction can take to commit. Set
+than a submitted transaction can take to commit. The reference operator
+reports a rejection only when the ledger definitively refused the command. A
+timeout, an unavailable or overloaded participant, a server error, or a command
+that is already in flight or already committed leaves the outcome unknown: the
+marker stays, the health check reports `settlement_outcome_unknown`, and the
+next tick reconciles first and then repeats the same command id, which the
+ledger deduplicates. `SUBMIT_TIMEOUT_SECONDS` (default 120) bounds the wait. Set
 `PROXY_BATCH_AMOUNT_CHANGES=disabled` to turn amount changes off; recipients
 can still be stopped and a new batch created.
 

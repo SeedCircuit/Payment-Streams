@@ -91,7 +91,8 @@ describe('validateBatchStream', () => {
 
   it('rejects schedules outside the limits', () => {
     expect(validateBatchStream(draft({ every: '1', unit: 'minutes' }), PAYER, CC, NOW).ok).toBe(false);
-    expect(validateBatchStream(draft({ periods: '53' }), PAYER, CC, NOW).ok).toBe(false);
+    expect(validateBatchStream(draft({ periods: '80' }), PAYER, CC, NOW).ok).toBe(true);
+    expect(validateBatchStream(draft({ periods: '81' }), PAYER, CC, NOW).ok).toBe(false);
     expect(validateBatchStream(draft({ start: '2026-12-11T09:00:00Z' }), PAYER, CC, NOW).ok).toBe(false);
   });
 });

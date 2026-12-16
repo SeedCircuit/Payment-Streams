@@ -30,11 +30,11 @@ export type MemberStatus =
 
 export const MEMBER_STATUS_LABEL: Readonly<Record<MemberStatus, string>> = {
   AwaitingFunding: 'Awaiting funding',
-  AwaitingAuthorization: 'Awaiting authorization',
+  AwaitingAuthorization: 'Awaiting recipient authorization',
   Active: 'Active',
   Paused: 'Paused',
-  Stopped: 'Stopped',
-  Finished: 'Finished',
+  Stopped: 'Cancelled',
+  Finished: 'Completed',
   Replaced: 'Replaced',
 };
 
@@ -51,6 +51,19 @@ export function memberStatus(record: DistributionRecord): MemberStatus {
 
 export function memberNotStarted(record: DistributionRecord, now: number): boolean {
   return memberStatus(record) === 'Active' && Date.parse(record.startTime) > now;
+}
+
+export function memberStatusLabel(record: DistributionRecord, now: number): string {
+  return memberNotStarted(record, now) ? 'Scheduled' : MEMBER_STATUS_LABEL[memberStatus(record)];
+}
+
+export function authorizedMessage(record: DistributionRecord, now: number): string {
+  const start = Date.parse(record.startTime);
+  if (start > now) {
+    const first = new Date(start + record.periodSeconds * 1000);
+    return `Receipt authorized. Payments are scheduled to start ${startsIn(new Date(start), now)}; your first payment is due ${first.toLocaleString()}.`;
+  }
+  return 'Receipt authorized. Payments are active; any that are already due are paid shortly.';
 }
 
 export function scheduledStart(members: readonly DistributionRecord[], now: number): Date | undefined {
@@ -191,7 +204,7 @@ export type BatchStatus =
 
 export const BATCH_STATUS_LABEL: Readonly<Record<BatchStatus, string>> = {
   NeedsFunding: 'Awaiting funding',
-  AwaitingRecipients: 'Awaiting recipients',
+  AwaitingRecipients: 'Awaiting recipient authorization',
   Active: 'Active',
   Paused: 'Paused',
   Finished: 'Completed',

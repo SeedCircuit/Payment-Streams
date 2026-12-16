@@ -256,8 +256,8 @@ function ReservedRow({
   const scheduled = scheduledPeriods(record);
   const badge = streamBadge(record, Date.now());
   const needsAction =
-    (outgoing && (badge === 'Awaiting funding' || badge === 'Awaiting recipient')) ||
-    (!outgoing && badge === 'Awaiting recipient');
+    (outgoing && (badge === 'Awaiting funding' || badge === 'Awaiting recipient authorization')) ||
+    (!outgoing && badge === 'Awaiting recipient authorization');
 
   return (
     <Link
@@ -279,7 +279,7 @@ function ReservedRow({
             {record.name ?? `${outgoing ? 'To' : 'From'} ${displayName(counterparty)}`}
           </div>
           <span style={{ fontSize: 11, color: needsAction ? 'var(--warn)' : 'var(--fg-4)' }}>
-            {outgoing && badge === 'Awaiting recipient' ? 'Waiting for recipient' : !outgoing && badge === 'Awaiting recipient' ? 'Authorize to start' : badge} · reserved
+            {badge} · reserved
           </span>
         </div>
       </div>

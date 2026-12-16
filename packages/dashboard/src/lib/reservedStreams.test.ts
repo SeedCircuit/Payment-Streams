@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { DistributionRecord } from '../api/client.js';
-import { isReservedStream } from './batchGroups.js';
+import { authorizedMessage, isReservedStream } from './batchGroups.js';
+import { fundedPeriods, nextPayment } from './distributionSchedule.js';
 import { awaitingYourAuthorization } from '../hooks/useDistributions.js';
 import { streamBadge } from '../components/streams/ReservedStreamCard.js';
 
@@ -50,13 +51,26 @@ describe('reserved streams', () => {
     expect(streamBadge(stream({ status: 'AwaitingFunding', totalFunded: '0' }), before)).toBe(
       'Awaiting funding',
     );
-    expect(streamBadge(stream(), before)).toBe('Awaiting recipient');
+    expect(streamBadge(stream(), before)).toBe('Awaiting recipient authorization');
     const authorized = stream({
       status: 'DistributionActive',
       recipientAuthorizations: [{ receiver: { owner: me, id: '' }, authorizationId: 'a' }],
     });
     expect(streamBadge(authorized, before)).toBe('Scheduled');
     expect(streamBadge(authorized, Date.parse(start) + 1_000)).toBe('Active');
+  });
+
+  it('say when payments start after authorizing a future stream', () => {
+    const before = Date.parse(start) - 3 * 86_400_000;
+    expect(authorizedMessage(stream(), before)).toMatch(/scheduled to start in 3 days/);
+    expect(authorizedMessage(stream(), Date.parse(start) + 1_000)).toMatch(/Payments are active/);
+  });
+
+  it('count funded payments for a recipient without the payer totals', () => {
+    expect(fundedPeriods(stream({ totalFunded: undefined, grossAmountPerPeriod: undefined, fundedPeriods: 2 }))).toBe(2);
+    expect(
+      nextPayment(stream({ totalFunded: undefined, fundedPeriods: 1, settlementCount: 1, status: 'DistributionActive' })),
+    ).toBeUndefined();
   });
 
   it('list only invitations this party still has to authorize', () => {

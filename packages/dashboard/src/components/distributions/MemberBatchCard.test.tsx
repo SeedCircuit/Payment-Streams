@@ -91,7 +91,7 @@ describe('MemberBatchCard', () => {
     expect(active.queryByRole('button', { name: /Copy invite/ })).toBeNull();
 
     const waiting = within(rowFor(bob));
-    expect(waiting.getByText('Awaiting authorization')).toBeInTheDocument();
+    expect(waiting.getByText('Awaiting recipient authorization')).toBeInTheDocument();
     expect(waiting.getByRole('button', { name: /Copy invite/ })).toBeInTheDocument();
     expect(waiting.queryByRole('button', { name: /Pause/ })).toBeNull();
 

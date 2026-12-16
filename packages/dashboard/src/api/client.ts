@@ -1601,6 +1601,7 @@ export interface DistributionRecord {
   readonly viewerRole?: 'payer' | 'recipient' | 'operator';
   readonly ownAmountPerPeriod?: string;
   readonly ownSettledTotal?: string;
+  readonly fundedPeriods?: number;
   readonly name?: string;
   readonly batchId?: string;
   readonly kind?: 'stream';

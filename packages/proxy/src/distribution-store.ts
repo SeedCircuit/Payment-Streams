@@ -94,9 +94,10 @@ export class DistributionStore {
     return this.state.layouts[batchId];
   }
 
-  setLayout(batchId: string, layout: 'stream'): void {
+  setLayout(batchId: string, layout: 'stream' | undefined): void {
     if (this.state.layouts[batchId] === layout) return;
-    this.state.layouts[batchId] = layout;
+    if (layout) this.state.layouts[batchId] = layout;
+    else delete this.state.layouts[batchId];
     this.persist();
   }
 

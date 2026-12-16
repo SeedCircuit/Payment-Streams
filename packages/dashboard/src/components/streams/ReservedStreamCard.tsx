@@ -14,6 +14,7 @@ import {
   batchStatus,
   memberAmount,
   memberStatus,
+  memberStatusLabel,
   scheduledStart,
   startsIn,
   type BatchGroup,
@@ -21,6 +22,7 @@ import {
 import {
   cadence,
   defaultPeriodsToFund,
+  fundedPeriods,
   nextPayment,
   scheduledPeriods,
   suggestedFundingDeadline,
@@ -46,13 +48,7 @@ function errorMessage(error: unknown): string {
 }
 
 export function streamBadge(record: DistributionRecord, now: number): string {
-  const status = memberStatus(record);
-  if (status === 'AwaitingFunding') return 'Awaiting funding';
-  if (status === 'AwaitingAuthorization') return 'Awaiting recipient';
-  if (status === 'Active') return Date.parse(record.startTime) > now ? 'Scheduled' : 'Active';
-  if (status === 'Paused') return 'Paused';
-  if (status === 'Finished') return 'Completed';
-  return 'Cancelled';
+  return memberStatus(record) === 'Replaced' ? 'Cancelled' : memberStatusLabel(record, now);
 }
 
 function NextStep({ title, children }: { readonly title: string; readonly children: ReactNode }) {
@@ -95,7 +91,6 @@ export function ReservedStreamCard({
   const now = useNow(15_000);
 
   const [fundingOpen, setFundingOpen] = useState(false);
-  const [periods, setPeriods] = useState('1');
   const [deadline, setDeadline] = useState('');
   const [fundMessage, setFundMessage] = useState<string | null>(null);
   const [cancelOpen, setCancelOpen] = useState(false);
@@ -116,13 +111,15 @@ export function ReservedStreamCard({
   const paid = new Decimal(record.totalGrossSettled ?? 0);
   const reserved = Decimal.max(0, new Decimal(record.totalFunded ?? 0).minus(paid));
   const progress = scheduled > 0 ? Math.min(1, record.settlementCount / scheduled) : 0;
+  const funded = fundedPeriods(record);
+  const partlyFunded = funded > 0 && funded < scheduled;
   const next = state === 'Active' ? nextPayment(record) : undefined;
   const link = inviteUrl(record.streamId);
 
+  const periods = defaultPeriodsToFund(record);
+
   const openFunding = () => {
-    const count = defaultPeriodsToFund(record);
-    setPeriods(String(count));
-    setDeadline(toLocalDateTimeInput(suggestedFundingDeadline(record, count)));
+    setDeadline(toLocalDateTimeInput(suggestedFundingDeadline(record, periods)));
     setFundMessage(null);
     fund.reset();
     setFundingOpen(true);
@@ -141,7 +138,7 @@ export function ReservedStreamCard({
       const result = await fund.mutateAsync({
         batchId: stream.batchId,
         payerParty: party,
-        periods: Number(periods),
+        periods,
         settlementDeadline: new Date(deadline),
         instrumentId: record.instrumentId,
         ...(asset?.holdingTemplateId ? { holdingTemplateId: asset.holdingTemplateId } : {}),
@@ -187,7 +184,7 @@ export function ReservedStreamCard({
     }
   };
 
-  const fundTotal = amount.times(Number(periods) || 0);
+  const fundTotal = amount.times(periods);
   const busy = pause.isPending || resume.isPending;
 
   return (
@@ -245,6 +242,14 @@ export function ReservedStreamCard({
             />
           </div>
         </div>
+      )}
+
+      {partlyFunded && (
+        <p style={{ margin: 0, fontSize: 12, lineHeight: 1.5, color: 'var(--warn)' }}>
+          Only {funded} of {scheduled} scheduled payments are reserved (
+          {trim(amount.times(funded))} of {trim(amount.times(scheduled))} {unit}). The stream ends
+          after payment {funded}.
+        </p>
       )}
 
       {status === 'NeedsFunding' && (
@@ -423,7 +428,7 @@ export function ReservedStreamCard({
               {trim(fundTotal)} {unit}
             </div>
             <div style={{ fontSize: 12, color: 'var(--fg-3)', marginTop: 2 }}>
-              {periods} × {trim(amount)} {unit}
+              All {periods} payments × {trim(amount)} {unit}
             </div>
           </div>
           <div
@@ -454,25 +459,6 @@ export function ReservedStreamCard({
             </summary>
             <div style={{ display: 'grid', gap: 10, marginTop: 10 }}>
               <label style={labelStyle}>
-                Payments to reserve
-                <input
-                  style={inputStyle}
-                  type="number"
-                  min={1}
-                  max={defaultPeriodsToFund(record)}
-                  step={1}
-                  value={periods}
-                  onChange={(event) => {
-                    const count = Number(event.target.value);
-                    setPeriods(event.target.value);
-                    if (Number.isSafeInteger(count) && count > 0) {
-                      setDeadline(toLocalDateTimeInput(suggestedFundingDeadline(record, count)));
-                    }
-                  }}
-                  required
-                />
-              </label>
-              <label style={labelStyle}>
                 Reservation ends
                 <input
                   style={inputStyle}
@@ -485,7 +471,7 @@ export function ReservedStreamCard({
               <span
                 style={{ ...eyebrowStyle, textTransform: 'none', letterSpacing: 0, fontSize: 11 }}
               >
-                Reserving fewer payments than scheduled ends the stream after those.
+                Every scheduled payment is reserved up front, so the recipient is paid in full.
               </span>
             </div>
           </details>

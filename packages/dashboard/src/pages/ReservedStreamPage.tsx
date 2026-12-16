@@ -7,6 +7,7 @@ import { useAuth } from '../store/auth.js';
 import { ErrorState, PageHeader, Skeleton } from '../components/common/index.js';
 import { ReservedStreamCard } from '../components/streams/ReservedStreamCard.js';
 import { MemberRecipientCard } from '../components/distributions/MemberRecipientCard.js';
+import { authorizedMessage } from '../lib/batchGroups.js';
 
 export function ReservedStreamPage() {
   const { batchId = '' } = useParams();
@@ -44,7 +45,7 @@ export function ReservedStreamPage() {
         recordId: record.contractId,
         text:
           result.confirmation === 'confirmed'
-            ? 'Receipt authorized. Payments start now; any already due are made straight away.'
+            ? authorizedMessage(record, Date.now())
             : 'Your wallet accepted the authorization but has not confirmed it yet. Do not authorize again; this page updates shortly.',
       });
     } catch {

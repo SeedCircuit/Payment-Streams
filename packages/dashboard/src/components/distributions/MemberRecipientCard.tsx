@@ -3,8 +3,8 @@ import { useNavigate } from 'react-router';
 import { WalletCards } from 'lucide-react';
 import type { DistributionAccount, DistributionRecord } from '../../api/client.js';
 import { displayName, fmtAmount, instrumentLabel } from '../../lib/format.js';
-import { MEMBER_STATUS_LABEL, memberNotStarted, memberStatus, startsIn } from '../../lib/batchGroups.js';
-import { cadence, formatSpan, isAuthorized, nextPayment, scheduledPeriods } from '../../lib/distributionSchedule.js';
+import { memberNotStarted, memberStatus, memberStatusLabel, startsIn } from '../../lib/batchGroups.js';
+import { cadence, formatSpan, fundedPeriods, isAuthorized, nextPayment, scheduledPeriods } from '../../lib/distributionSchedule.js';
 import { useNow } from '../primitives/useNow.js';
 import { Metric, StatusChip, formatWhen } from './shared.js';
 
@@ -37,6 +37,7 @@ export function MemberRecipientCard({
       ? record.legs.filter((leg) => leg.receiver.owner === party && !isAuthorized(record, leg.receiver))
       : [];
   const ownAmount = new Decimal(record.ownAmountPerPeriod ?? 0);
+  const funded = fundedPeriods(record);
   const replaced = status === 'Replaced';
 
   return (
@@ -63,7 +64,7 @@ export function MemberRecipientCard({
           </div>
         </div>
         <StatusChip
-          label={notStarted ? 'Scheduled' : MEMBER_STATUS_LABEL[status]}
+          label={memberStatusLabel(record, now)}
           tone={notStarted ? 'muted' : status === 'Active' || status === 'Finished' ? 'good' : status === 'Paused' ? 'warn' : status === 'Stopped' ? 'danger' : 'muted'}
         />
       </div>
@@ -72,9 +73,22 @@ export function MemberRecipientCard({
         <Metric label="You receive per period" value={`${fmtAmount(ownAmount.toFixed())} ${unit}`} />
         <Metric label="Paid to you" value={`${fmtAmount(record.ownSettledTotal ?? '0')} ${unit}`} />
         {scheduled !== undefined && (
-          <Metric label="Total expected" value={`${fmtAmount(ownAmount.times(scheduled).toFixed())} ${unit}`} />
+          <Metric label="Total scheduled" value={`${fmtAmount(ownAmount.times(scheduled).toFixed())} ${unit}`} />
+        )}
+        {scheduled !== undefined && funded > 0 && (
+          <Metric
+            label="Reserved by the payer"
+            value={funded >= scheduled ? `All ${scheduled} payments` : `${funded} of ${scheduled} payments`}
+          />
         )}
       </div>
+      {scheduled !== undefined && funded > 0 && funded < scheduled && (
+        <p style={{ margin: '10px 0 0', fontSize: 12, color: 'var(--warn)' }}>
+          Only {funded} of {scheduled} scheduled payments ({fmtAmount(ownAmount.times(funded).toFixed())} of{' '}
+          {fmtAmount(ownAmount.times(scheduled).toFixed())} {unit}) are reserved. Payments stop after payment {funded}{' '}
+          unless the payer reserves more.
+        </p>
+      )}
 
       {status === 'AwaitingFunding' && (
         <p style={{ margin: '10px 0 0', fontSize: 12, color: 'var(--fg-3)' }}>
@@ -83,8 +97,9 @@ export function MemberRecipientCard({
       )}
       {status === 'AwaitingAuthorization' && (
         <p style={{ margin: '10px 0 0', fontSize: 12, color: 'var(--fg-3)' }}>
-          Payments start as soon as you authorize; periods already due are paid in catch-up while the
-          funding lasts.
+          {Date.parse(record.startTime) > now
+            ? `Authorize receipt now; payments are scheduled to start ${formatWhen(record.startTime)} (${startsIn(new Date(record.startTime), now)}).`
+            : 'Payments start as soon as you authorize; any already due are paid straight away.'}
         </p>
       )}
       {notStarted && (

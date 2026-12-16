@@ -247,7 +247,8 @@ export function CreateReservedStreamPage() {
             )}
             <p style={{ margin: 0, fontSize: 11.5, color: 'var(--fg-4)' }}>
               Each payment is made at the end of its period, so the first one arrives one period
-              after the start.
+              after the start. A stream has up to {BATCH_LIMITS.maxPeriods} payments; for a longer
+              stream, pay daily or weekly. The whole schedule is reserved up front.
             </p>
           </section>
         </div>

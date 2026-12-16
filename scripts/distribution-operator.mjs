@@ -2,6 +2,7 @@
 
 import { createHash } from 'node:crypto';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { SubmitError, submitOutcome } from './settlement-outcome.mjs';
 
 const env = (key, fallback = '') => String(process.env[key] ?? fallback).trim();
 const PROXY = env('PROXY_URL', 'http://127.0.0.1:4000').replace(/\/+$/, '');
@@ -16,6 +17,7 @@ const PARTY_TOKEN = env('PARTY_TOKEN');
 const HEARTBEAT_FILE = env('HEARTBEAT_FILE');
 const ALLOCATION = '#splice-api-token-allocation-v2:Splice.Api.Token.AllocationV2:Allocation';
 const SCALE = 10n ** 10n;
+const SUBMIT_TIMEOUT_MS = Math.max(10, Number(env('SUBMIT_TIMEOUT_SECONDS', '120')) || 120) * 1000;
 
 const log = (...parts) => console.log(new Date().toISOString().slice(0, 19), ...parts);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -144,15 +146,25 @@ async function submit(party, prepared, commandId) {
     ...(LEDGER_USER ? { userId: LEDGER_USER } : {}),
     ...(prepared.disclosedContracts?.length ? { disclosedContracts: prepared.disclosedContracts } : {}),
   };
-  const res = await fetch(`${LEDGER}/v2/commands/submit-and-wait`, {
-    method: 'POST',
-    headers: ledgerHeaders(),
-    body: JSON.stringify(body),
-  });
+  let res;
+  try {
+    res = await fetch(`${LEDGER}/v2/commands/submit-and-wait`, {
+      method: 'POST',
+      headers: ledgerHeaders(),
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(SUBMIT_TIMEOUT_MS),
+    });
+  } catch (err) {
+    throw new SubmitError(`submit ${commandId}: no response (${err.message})`, 'unknown');
+  }
   const json = await res.json().catch(() => ({}));
   if (res.status !== 200) {
-    throw new Error(`submit ${commandId}: HTTP ${res.status} ${String(json.cause ?? JSON.stringify(json)).slice(0, 400)}`);
+    throw new SubmitError(
+      `submit ${commandId}: HTTP ${res.status} ${String(json.cause ?? JSON.stringify(json)).slice(0, 400)}`,
+      submitOutcome(res.status, json),
+    );
   }
+  if (!json.updateId) throw new SubmitError(`submit ${commandId}: no update id in the response`, 'unknown');
   return json.updateId;
 }
 
@@ -506,6 +518,10 @@ async function tickBatch(batchId, members, live, problems) {
   try {
     updateId = await submit(OPERATOR, prepared.json, `${batchId}-settle-${key}`);
   } catch (err) {
+    if (err.outcome !== 'rejected') {
+      log(`${batchId}: payment outcome unknown (${err.message}); retrying with the same command after reconciling`);
+      return 'settlement_outcome_unknown';
+    }
     await proxy('POST', `/api/batches/${batchId}/settlement-rejected`, { allocationCid: prepared.json.allocationCid }, SERVICE_TOKEN).catch(() => undefined);
     throw err;
   }
@@ -548,7 +564,7 @@ async function tick(only) {
   for (const [batchId, members] of batches) {
     try {
       const reason = await tickBatch(batchId, members, live, problems);
-      if (['reconcile_blocked', 'reserve_shortfall', 'unrecordable_payment'].includes(reason)) {
+      if (['reconcile_blocked', 'reserve_shortfall', 'unrecordable_payment', 'settlement_outcome_unknown'].includes(reason)) {
         problems.push({ streamId: batchId, problem: reason });
       } else if (!QUIET_SETTLE_REASONS.has(reason) && !['idle', 'released', 'awaiting_funding', 'settlement_in_progress'].includes(reason)) {
         problems.push({ streamId: batchId, problem: `settle_${reason}` });

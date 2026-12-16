@@ -720,6 +720,11 @@ function minPeriodSeconds(): number {
   return Number.isSafeInteger(configured) && configured >= 60 ? configured : 300;
 }
 
+function maxPeriods(): number {
+  const configured = Number(process.env['PROXY_BATCH_MAX_PERIODS'] ?? 80);
+  return Number.isSafeInteger(configured) && configured >= 1 ? configured : 80;
+}
+
 function describeSeconds(seconds: number): string {
   if (seconds % 86_400 === 0) return seconds === 86_400 ? '1 day' : `${seconds / 86_400} days`;
   if (seconds % 3_600 === 0) return seconds === 3_600 ? '1 hour' : `${seconds / 3_600} hours`;
@@ -730,7 +735,7 @@ function describeSeconds(seconds: number): string {
 export const SELF_SERVE_LIMITS = {
   minPeriodSeconds: minPeriodSeconds(),
   maxPeriodSeconds: 31 * 86_400,
-  maxPeriods: 52,
+  maxPeriods: maxPeriods(),
   maxLegs: 25,
   maxStartSkewMs: 5 * 60_000,
   maxStartAheadMs: 30 * 86_400_000,
@@ -895,6 +900,9 @@ export function projectDistributionFor(
       })),
     ownAmountPerPeriod: trimDecimal(perPeriod),
     ownSettledTotal: trimDecimal(settled),
+    fundedPeriods: new Decimal(record.grossAmountPerPeriod).gt(0)
+      ? new Decimal(record.totalFunded).div(record.grossAmountPerPeriod).floor().toNumber()
+      : 0,
     viewerRole: 'recipient',
   };
 }

@@ -46,6 +46,11 @@ function configuredMinPeriodSeconds(): number {
   return Number.isSafeInteger(configured) && configured >= 60 ? configured : 300;
 }
 
+function configuredMaxPeriods(): number {
+  const configured = Number(import.meta.env.VITE_BATCH_MAX_PERIODS ?? 80);
+  return Number.isSafeInteger(configured) && configured >= 1 ? configured : 80;
+}
+
 export function describePeriod(seconds: number): string {
   if (seconds % 86_400 === 0) return seconds === 86_400 ? '1 day' : `${seconds / 86_400} days`;
   if (seconds % 3_600 === 0) return seconds === 3_600 ? '1 hour' : `${seconds / 3_600} hours`;
@@ -56,7 +61,7 @@ export function describePeriod(seconds: number): string {
 export const BATCH_LIMITS = {
   maxNameLength: 80,
   maxRecipients: 25,
-  maxPeriods: 52,
+  maxPeriods: configuredMaxPeriods(),
   minPeriodSeconds: configuredMinPeriodSeconds(),
   maxPeriodSeconds: 31 * 86_400,
   startSkewMs: 5 * 60_000,

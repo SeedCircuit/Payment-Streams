@@ -1,7 +1,7 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -988,6 +988,12 @@ test('the payer funds a whole batch once and every recipient is recorded in one 
     body: { settlementDeadline: deadline, inputHoldingCids: ['holding-1'] },
   });
   assert.equal(stranger.status, 403);
+  const partial = await call('POST', `/api/batches/${batchId}/prepare-funding`, {
+    party: PAYER,
+    body: { settlementDeadline: deadline, inputHoldingCids: ['holding-1'], periods: 1 },
+  });
+  assert.equal(partial.status, 400);
+  assert.equal(partial.body.reason, 'full_funding_required');
   const prepared = await call('POST', `/api/batches/${batchId}/prepare-funding`, {
     party: PAYER,
     body: { settlementDeadline: deadline, inputHoldingCids: ['holding-1'] },
@@ -1514,6 +1520,34 @@ test('the shortest period is 5 minutes unless the deployment allows 1 minute', a
   }
 });
 
+test('a schedule has at most 80 payments unless the deployment changes it', async () => {
+  const payer = 'periods-payer::1220abcdef03';
+  const schedule = (periods) => {
+    const start = new Date(Date.now() + 60_000);
+    return batch({ periodSeconds: 300, startTime: start.toISOString(), endTime: new Date(start.getTime() + periods * 300_000).toISOString() });
+  };
+  const limit = proxyEnv.PROXY_DISTRIBUTION_DAILY_CREATE_LIMIT;
+  proxyEnv.PROXY_DISTRIBUTION_DAILY_CREATE_LIMIT = '100';
+  await restartProxy();
+  try {
+    const tooMany = await call('POST', '/api/distributions', { party: payer, body: schedule(81) });
+    assert.equal(tooMany.status, 400);
+    assert.match(tooMany.body.error, /between 1 and 80/);
+    const most = await call('POST', '/api/distributions', { party: payer, body: schedule(80) });
+    assert.equal(most.status, 201, JSON.stringify(most.body));
+    assert.equal(most.body.periods, 80);
+    proxyEnv.PROXY_BATCH_MAX_PERIODS = '10';
+    await restartProxy();
+    const capped = await call('POST', '/api/distributions', { party: payer, body: schedule(11) });
+    assert.equal(capped.status, 400);
+    assert.match(capped.body.error, /between 1 and 10/);
+  } finally {
+    delete proxyEnv.PROXY_BATCH_MAX_PERIODS;
+    proxyEnv.PROXY_DISTRIBUTION_DAILY_CREATE_LIMIT = limit;
+    await restartProxy();
+  }
+});
+
 test('a stream is a one-recipient reservation that keeps its kind across a restart', async () => {
   const payer = 'stream-payer::1220abcdef02';
   const limit = proxyEnv.PROXY_DISTRIBUTION_DAILY_CREATE_LIMIT;
@@ -1540,6 +1574,25 @@ test('a stream is a one-recipient reservation that keeps its kind across a resta
     const mine = seen.body.filter((record) => record.batchId === created.body.batchId);
     assert.equal(mine.length, 1);
     assert.equal(mine[0].kind, 'stream');
+    assert.equal(mine[0].fundedPeriods, 0);
+    const asBatch = await call('POST', '/api/distributions', {
+      party: payer,
+      body: { ...single, kind: undefined },
+      headers: { 'Idempotency-Key': 'stream-kind-1' },
+    });
+    assert.equal(asBatch.status, 409);
+    const statePath = proxyEnv.PROXY_DISTRIBUTION_STATE_FILE;
+    const state = JSON.parse(readFileSync(statePath, 'utf8'));
+    delete state.layouts[created.body.batchId];
+    writeFileSync(statePath, JSON.stringify(state));
+    await restartProxy();
+    const lost = await call('GET', '/api/distributions', { party: ALICE });
+    assert.equal(lost.body.find((record) => record.batchId === created.body.batchId).kind, undefined);
+    const restored = await call('POST', '/api/distributions', { party: payer, body: single, headers: { 'Idempotency-Key': 'stream-kind-1' } });
+    assert.equal(restored.status, 200);
+    assert.equal(restored.body.kind, 'stream');
+    const again = await call('GET', '/api/distributions', { party: ALICE });
+    assert.equal(again.body.find((record) => record.batchId === created.body.batchId).kind, 'stream');
     const batchCreated = await call('POST', '/api/distributions', { party: payer, body: batch() });
     const batchSeen = await call('GET', '/api/distributions', { party: payer });
     assert.ok(batchSeen.body.filter((record) => record.batchId === batchCreated.body.batchId).every((record) => record.kind === undefined));

@@ -111,7 +111,6 @@ export function MemberBatchCard({
   const cancelBatch = useCancelBatch();
 
   const [fundingOpen, setFundingOpen] = useState(false);
-  const [periods, setPeriods] = useState('1');
   const [deadline, setDeadline] = useState('');
   const [fundMessage, setFundMessage] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
@@ -138,10 +137,10 @@ export function MemberBatchCard({
   const asset = findAsset(assets.data, first.instrumentId);
   const reservationEnds = members.find((record) => record.currentSettlementDeadline)?.currentSettlementDeadline;
 
+  const periods = defaultPeriodsToFund(fundingBase);
+
   const openFunding = () => {
-    const count = defaultPeriodsToFund(fundingBase);
-    setPeriods(String(count));
-    setDeadline(toLocalDateTimeInput(suggestedFundingDeadline(fundingBase, count)));
+    setDeadline(toLocalDateTimeInput(suggestedFundingDeadline(fundingBase, periods)));
     setFundMessage(null);
     fund.reset();
     setFundingOpen(true);
@@ -160,7 +159,7 @@ export function MemberBatchCard({
       const result = await fund.mutateAsync({
         batchId: batch.batchId,
         payerParty: party,
-        periods: Number(periods),
+        periods,
         settlementDeadline: new Date(deadline),
         instrumentId: first.instrumentId,
         ...(asset?.holdingTemplateId ? { holdingTemplateId: asset.holdingTemplateId } : {}),
@@ -488,25 +487,12 @@ export function MemberBatchCard({
         }
       >
         <form id={`batch-funding-form-${batch.batchId}`} onSubmit={submitFunding}>
-          <label style={labelStyle}>
-            Payments to fund now
-            <input
-              style={inputStyle}
-              type="number"
-              min={1}
-              max={defaultPeriodsToFund(fundingBase)}
-              step={1}
-              value={periods}
-              onChange={(event) => {
-                const nextPeriods = Number(event.target.value);
-                setPeriods(event.target.value);
-                if (Number.isSafeInteger(nextPeriods) && nextPeriods > 0) {
-                  setDeadline(toLocalDateTimeInput(suggestedFundingDeadline(fundingBase, nextPeriods)));
-                }
-              }}
-              required
-            />
-          </label>
+          <div style={{ fontSize: 12.5, color: 'var(--fg-2)', marginBottom: 12 }}>
+            You reserve all {periods} scheduled payments:{' '}
+            <span className="mono" style={{ color: 'var(--fg)' }}>
+              {trim(totals.unfundedPerPeriod.times(periods))} {unit}
+            </span>
+          </div>
           <label style={labelStyle}>
             Reservation ends
             <input
@@ -517,13 +503,13 @@ export function MemberBatchCard({
               required
             />
           </label>
-          {periods && Number(periods) > 0 && (
+          {periods > 0 && (
             <div style={{ marginTop: 14, padding: 12, borderRadius: 10, background: 'var(--card-2)', fontSize: 12, color: 'var(--fg-3)' }}>
               <FundingBalance
                 party={party ?? undefined}
                 instrumentId={first.instrumentId}
                 asset={asset}
-                reserving={totals.unfundedPerPeriod.times(Number(periods))}
+                reserving={totals.unfundedPerPeriod.times(periods)}
                 canTopUpLater={false}
               />
               <div style={{ ...eyebrowStyle, marginBottom: 9 }}>Paid each period</div>
@@ -537,8 +523,8 @@ export function MemberBatchCard({
               ))}
               <p style={{ margin: '10px 0 0', fontSize: 11.5, lineHeight: 1.5 }}>
                 The funds stay in your wallet, locked for these payments. Each recipient is paid from
-                this reservation as soon as they authorize. A batch is funded once: if you fund fewer
-                payments than scheduled, the batch ends after those. Anything unpaid when the
+                this reservation as soon as they authorize. Every scheduled payment is reserved up
+                front, so each recipient is paid in full. Anything unpaid when the
                 reservation ends, or when you stop a recipient or cancel, is released back to you.
                 Network or wallet transaction fees may also apply; your wallet shows them before you
                 approve.
