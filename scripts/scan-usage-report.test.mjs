@@ -10,7 +10,10 @@ import {
   featuredAppsFrom,
   formatLifecycleTable,
   registryFrom,
+  settlementIdsNeedingVerdicts,
+  verdictFromEvent,
 } from './scan-usage-report.mjs';
+import { cadenceLabel, renderEvidencePage, windowLength } from './m4-evidence-page.mjs';
 
 const DAY = 86_400_000;
 const T0 = Date.parse('2026-01-01T00:00:00.000Z');
@@ -775,4 +778,93 @@ test('A is clamped to the scheduled start, scheduled end and funding deadline', 
   const nr = mrel(milestoneReport([noSchedule], scanFor(noSchedule)), 'ns2/r1');
   assert.deepEqual(nr.activeThroughoutWindow.reasons, ['invalid_schedule']);
   assert.equal(nr.qualifies, false);
+});
+
+const USDCX_ADMIN = 'usdc-registrar::1220usdc';
+const OPERATOR = 'operator::1220f00d';
+const usdcxStream = (id, payer, receiver) => ({
+  ...lcStream(id, payer, [['r1', receiver]]),
+  instrument: { admin: USDCX_ADMIN, id: 'USDCx' },
+});
+const verdictsFor = (stream, change = () => ({})) => stream.events
+  .filter((e) => e.type === 'settled')
+  .map((e) => ({
+    updateId: e.settlementId, recordTime: e.at, accepted: true,
+    submittingParties: [OPERATOR],
+    informees: [OPERATOR, stream.payer, ...stream.legs.map((l) => l.receiver), USDCX_ADMIN],
+    appActivityParties: ['app-provider::1220aaaa'],
+    publicContents: false,
+    ...change(e.sequence),
+  }));
+
+test('a private-token stream qualifies on public approval records the operator submitted', () => {
+  const s = usdcxStream('usd', PAYER_A, R1);
+  const lc = milestoneReport([s], [], { verdicts: verdictsFor(s) });
+  const r = mrel(lc, 'usd/r1');
+  assert.equal(r.scheduledSettlementsSucceeded.status, 'pass');
+  assert.deepEqual(r.scheduledSettlementsSucceeded.byCorroboration, { publicContents: 0, publicVerdict: 4 });
+  assert.equal(r.scheduledSettlementsSucceeded.paymentTimes[0].corroboration, 'public_verdict');
+  assert.equal(r.scheduledSettlementsSucceeded.paymentTimes[0].paidAtSource, 'public_verdict');
+  assert.deepEqual(r.asset, { id: 'USDCx', admin: USDCX_ADMIN, label: 'USDCx' });
+  assert.equal(r.qualifies, true);
+  assert.deepEqual(lc.milestone.qualifyingStreamsByAsset, { USDCx: 1 });
+  assert.deepEqual(lc.milestone.settlementCorroboration, { publicContents: 0, publicVerdict: 4 });
+});
+
+test('an approval record does not corroborate a payment it cannot be tied to', () => {
+  const cases = {
+    rejected: () => ({ accepted: false }),
+    otherSubmitter: () => ({ submittingParties: ['someone-else::1220beef'] }),
+    noReceiver: () => ({ informees: [OPERATOR, PAYER_A, USDCX_ADMIN] }),
+    noRegistrar: () => ({ informees: [OPERATOR, PAYER_A, R1] }),
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    const s = usdcxStream(name, PAYER_A, R1);
+    const lc = milestoneReport([s], [], { verdicts: verdictsFor(s, (k) => (k === 6 ? change() : {})) });
+    assert.deepEqual(mrel(lc, `${name}/r1`).scheduledSettlementsSucceeded.uncorroboratedSequences, [6], name);
+    assert.equal(mrel(lc, `${name}/r1`).qualifies, false, name);
+  }
+});
+
+test('approval records are read from Scan events and only looked up for payments without public contents', () => {
+  const v = verdictFromEvent({
+    update: null,
+    verdict: {
+      update_id: 'u1', record_time: at(1), verdict_result: 'VERDICT_RESULT_ACCEPTED', submitting_parties: [OPERATOR],
+      transaction_views: { views: [{ informees: [PAYER_A, R1] }, { informees: [R1, USDCX_ADMIN] }] },
+    },
+    app_activity_records: { records: [{ party: 'app-provider::1220aaaa', weight: 1 }] },
+  });
+  assert.deepEqual(v, {
+    updateId: 'u1', recordTime: at(1), accepted: true, submittingParties: [OPERATOR],
+    informees: [PAYER_A, R1, USDCX_ADMIN], appActivityParties: ['app-provider::1220aaaa'], publicContents: false,
+  });
+  assert.equal(verdictFromEvent({ update: null }), null);
+  const cc = lcStream('cc', PAYER_A, [['r1', R1]]);
+  const usd = usdcxStream('usd', PAYER_A, R1);
+  const needed = settlementIdsNeedingVerdicts(lifecycleDoc([cc, usd]), scanFor(cc));
+  assert.equal(needed.length, 9);
+  assert.ok(needed.every((id) => id.startsWith('upd-usd-')));
+});
+
+test('the evidence page links every payment and leaves out wallets and amounts', () => {
+  const cc = lcStream('cc111111', PAYER_A, [['r1', R1]]);
+  const usd = usdcxStream('usd22222', PAYER_B, R2);
+  const lc = milestoneReport([cc, usd], scanFor(cc), { verdicts: verdictsFor(usd) });
+  const html = renderEvidencePage({ generatedAt: at(70), ...lc }, {
+    appNames: { ...appNames, 'app-b': { ...appNames['app-b'], name: 'B <script>' } },
+  });
+  assert.match(html, /^<!DOCTYPE html>/);
+  assert.match(html, /href="https:\/\/ccview\.io\/updates\/upd-usd22222-5"/);
+  assert.match(html, /Public approval record/);
+  assert.match(html, /Public contents/);
+  assert.match(html, /B &lt;script&gt;/);
+  assert.doesNotMatch(html, /<script>/);
+  for (const party of [PAYER_A, PAYER_B, R1, R2]) assert.equal(html.includes(party), false, party);
+  assert.doesNotMatch(html, /grossAmount|amountPerPeriod/);
+  assert.equal(cadenceLabel(604800), 'Every week');
+  assert.equal(cadenceLabel(86400), 'Daily');
+  assert.equal(cadenceLabel(120), 'Every 2 minutes');
+  assert.equal(windowLength(30), '30-day');
+  assert.equal(windowLength(0.0027778), '4-minute');
 });

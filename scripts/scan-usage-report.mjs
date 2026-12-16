@@ -43,10 +43,13 @@
  *   META_KEY / APP_META_KEY / INTEGRATOR_META_KEY / REF_PATTERN overrides
  *   QUALIFY_DAYS=30 MAX_GAP_FACTOR=1.5 WINDOW_START WINDOW_END TARGET_APPS=5 TARGET_STREAMS=50
  *   LIFECYCLE_FILE=lifecycle.json SETTLE_GRACE_SECONDS=86400 MIGRATION_ID MAX_PAGES=2000 PAGE_SIZE=100
+ *   EVIDENCE_HTML=evidence.html EXPLORER_URL=https://ccview.io/updates/
+
  */
 
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { renderEvidencePage } from './m4-evidence-page.mjs';
 
 const env = (k, d = '') => String(process.env[k] ?? d).trim();
 const SCAN = env('SCAN_URL').replace(/\/+$/, '');
@@ -575,7 +578,49 @@ export function dueInstants(stream, window) {
   return due;
 }
 
-export function evaluateScheduledSettlements(stream, legId, window, { graceMs = 86_400_000, coverageToMs, scanByUpdateId = new Map() } = {}) {
+export function verdictFromEvent(event) {
+  const v = event?.verdict;
+  if (!v?.update_id) return null;
+  const views = v.transaction_views?.views ?? [];
+  return {
+    updateId: v.update_id,
+    recordTime: v.record_time ?? null,
+    accepted: v.verdict_result === 'VERDICT_RESULT_ACCEPTED',
+    submittingParties: v.submitting_parties ?? [],
+    informees: [...new Set(views.flatMap((view) => view.informees ?? []))],
+    appActivityParties: (event.app_activity_records?.records ?? []).map((r) => r.party).filter(Boolean),
+    publicContents: event.update !== null && event.update !== undefined,
+  };
+}
+
+export function verdictCorroborates(verdict, { operator, payer, receiver, assetAdmin } = {}) {
+  if (!verdict?.accepted || !operator || !payer || !receiver) return false;
+  const parties = new Set(verdict.informees ?? []);
+  return (verdict.submittingParties ?? []).includes(operator)
+    && parties.has(payer)
+    && parties.has(receiver)
+    && (!assetAdmin || parties.has(assetAdmin));
+}
+
+export function assetOf(instrument) {
+  const id = instrument?.id ?? null;
+  return { id, admin: instrument?.admin ?? null, label: id === 'Amulet' ? 'CC' : id ?? 'unknown' };
+}
+
+export function settlementIdsNeedingVerdicts(lifecycle, evidence = []) {
+  const withContents = new Set(evidence.filter((e) => e?.kind === 'settle_batch' && e.updateId).map((e) => e.updateId));
+  const ids = new Set();
+  for (const stream of lifecycle?.streams ?? []) {
+    for (const ev of stream.events ?? []) {
+      if (ev.type === 'settled' && ev.settlementId && !withContents.has(ev.settlementId)) ids.add(ev.settlementId);
+    }
+  }
+  return [...ids];
+}
+
+export function evaluateScheduledSettlements(stream, legId, window, {
+  graceMs = 86_400_000, coverageToMs, scanByUpdateId = new Map(), verdictByUpdateId = new Map(), operator,
+} = {}) {
   const due = dueInstants(stream, window);
   const empty = { due: 0, settledOnTime: 0, late: 0, missing: 0, uncorroborated: 0, pending: 0 };
   if (due === null) return { status: 'fail', reasons: ['invalid_schedule'], ...empty };
@@ -586,6 +631,8 @@ export function evaluateScheduledSettlements(stream, legId, window, { graceMs = 
   }
   const seq = { onTime: [], late: [], missing: [], uncorroborated: [], pending: [], recordedLate: [] };
   const paymentTimes = [];
+  const receiver = (stream.legs ?? []).find((l) => l.legId === legId)?.receiver;
+  const byCorroboration = { publicContents: 0, publicVerdict: 0 };
   for (const { k, dueMs } of due) {
     const settled = settledBySequence.get(k);
     if (!settled) {
@@ -597,9 +644,15 @@ export function evaluateScheduledSettlements(stream, legId, window, { graceMs = 
       && (row.legs ?? []).some((l) => l.legId === legId
         && (l.streamId ?? row.streamId) === stream.streamId
         && (l.sequence ?? sequenceOf(row)) === k);
-    if (!corroborated) seq.uncorroborated.push(k);
-    const paidMs = corroborated ? toMs(row.recordTime) : toMs(settled.settledAt ?? settled.at);
-    const source = corroborated ? 'scan_settlement' : settled.settledAt ? 'recorded_settled_at' : 'recorded_at';
+    const verdict = !corroborated && settled.settlementId ? verdictByUpdateId.get(settled.settlementId) : undefined;
+    const byVerdict = !corroborated && verdictCorroborates(verdict, {
+      operator, payer: stream.payer, receiver, assetAdmin: stream.instrument?.admin ?? undefined,
+    });
+    if (corroborated) byCorroboration.publicContents += 1;
+    else if (byVerdict) byCorroboration.publicVerdict += 1;
+    else seq.uncorroborated.push(k);
+    const paidMs = corroborated ? toMs(row.recordTime) : byVerdict ? toMs(verdict.recordTime) : toMs(settled.settledAt ?? settled.at);
+    const source = corroborated ? 'scan_settlement' : byVerdict ? 'public_verdict' : settled.settledAt ? 'recorded_settled_at' : 'recorded_at';
     (Number.isFinite(paidMs) && paidMs <= dueMs + graceMs ? seq.onTime : seq.late).push(k);
     const recordedMs = toMs(settled.at);
     if (Number.isFinite(recordedMs) && recordedMs > dueMs + graceMs) seq.recordedLate.push(k);
@@ -608,6 +661,9 @@ export function evaluateScheduledSettlements(stream, legId, window, { graceMs = 
       paidAt: Number.isFinite(paidMs) ? new Date(paidMs).toISOString() : null,
       paidAtSource: source,
       recordedAt: settled.at ?? null,
+      updateId: settled.settlementId ?? null,
+      corroboration: corroborated ? 'public_contents' : byVerdict ? 'public_verdict' : null,
+      ...(byVerdict && verdict.appActivityParties?.length ? { appActivityParties: verdict.appActivityParties } : {}),
     });
   }
   const reasons = [
@@ -621,7 +677,7 @@ export function evaluateScheduledSettlements(stream, legId, window, { graceMs = 
   return {
     status, reasons,
     due: due.length, settledOnTime: seq.onTime.length, late: seq.late.length, missing: seq.missing.length,
-    uncorroborated: seq.uncorroborated.length, pending: seq.pending.length,
+    uncorroborated: seq.uncorroborated.length, pending: seq.pending.length, byCorroboration,
     dueSequences: due.map((d) => d.k), lateSequences: seq.late, missingSequences: seq.missing,
     uncorroboratedSequences: seq.uncorroborated, pendingSequences: seq.pending,
     recordedLateSequences: seq.recordedLate, paymentTimes,
@@ -940,6 +996,8 @@ export function buildLifecycleReport(evidence, opts = {}) {
     const exportCoverage = lifecycleCoverageOf(lifecycle.coverage);
     const coverageToMs = exportCoverage.coveredToMs;
     const scanByUpdateId = new Map(payments.filter((p) => p.kind === 'settle_batch').map((p) => [p.updateId, p]));
+    const verdictByUpdateId = new Map((opts.verdicts ?? []).filter(Boolean).map((v) => [v.updateId, v]));
+    const operator = lifecycle.operator ?? undefined;
     const tagByStream = new Map();
     for (const p of payments) {
       if (p.streamId && !tagByStream.has(p.streamId)) tagByStream.set(p.streamId, p);
@@ -955,12 +1013,15 @@ export function buildLifecycleReport(evidence, opts = {}) {
         ? 'unregistered_payer'
         : featuredApps.has(registryApp) ? 'verified_featured_app' : 'registered_not_featured';
       for (const leg of stream.legs) {
-        const scheduled = evaluateScheduledSettlements(stream, leg.legId, window, { graceMs, coverageToMs, scanByUpdateId });
+        const scheduled = evaluateScheduledSettlements(stream, leg.legId, window, { graceMs, coverageToMs, scanByUpdateId, verdictByUpdateId, operator });
         const wouldQualify = passes(active) && passes(scheduled);
         const rec = {
           relationship: `${stream.streamId}/${leg.legId}`, streamId: stream.streamId, legId: leg.legId,
           payer: stream.payer, receiver: leg.receiver,
           app: attribution.app, attributedBy: attribution.source, eligibility,
+          asset: assetOf(stream.instrument),
+          periodSeconds: Number(stream.periodSeconds) || null,
+          startTime: stream.startTime ?? null, endTime: stream.endTime ?? null,
           activeThroughoutWindow: active,
           scheduledSettlementsSucceeded: scheduled,
           qualifies: wouldQualify && conflictSequences.length === 0,
@@ -1036,6 +1097,11 @@ export function buildLifecycleReport(evidence, opts = {}) {
     settleGraceSeconds,
     verifiedFeaturedApps: { count: verifiedApps.length, target: targetApps, met: appsMet, apps: verifiedApps },
     qualifyingStreams: { count: featuredQualifying.length, target: targetStreams, met: streamsMet },
+    qualifyingStreamsByAsset: featuredQualifying.reduce((acc, r) => ({ ...acc, [r.asset?.label ?? 'unknown']: (acc[r.asset?.label ?? 'unknown'] ?? 0) + 1 }), {}),
+    settlementCorroboration: featured.reduce((acc, r) => ({
+      publicContents: acc.publicContents + (r.scheduledSettlementsSucceeded.byCorroboration?.publicContents ?? 0),
+      publicVerdict: acc.publicVerdict + (r.scheduledSettlementsSucceeded.byCorroboration?.publicVerdict ?? 0),
+    }), { publicContents: 0, publicVerdict: 0 }),
     activeThroughoutWindow: { count: featuredTally.activeThroughoutWindow, activeOnly: featuredTally.activeOnly },
     scheduledSettlementsSucceeded: { count: featuredTally.scheduledSettlementsSucceeded, settlementsOnly: featuredTally.settlementsOnly },
     ecosystemAdoption: {
@@ -1097,6 +1163,8 @@ export function formatLifecycleTable(lifecycle) {
     `  Window: ${m.window ? `${m.window.start} → ${m.window.end}` : 'not set'}, settle grace ${m.settleGraceSeconds}s`,
     `  Verified featured apps with >=1 qualifying stream: ${m.verifiedFeaturedApps.count} / ${m.verifiedFeaturedApps.target}`,
     `  Qualifying streams (featured apps, A and B): ${m.qualifyingStreams.count} / ${m.qualifyingStreams.target}`,
+    `  Qualifying by asset: ${Object.entries(m.qualifyingStreamsByAsset ?? {}).map(([a, n]) => `${a} ${n}`).join(', ') || 'none'}` +
+      ` (payments verified by public contents ${m.settlementCorroboration?.publicContents ?? 0}, by approval record ${m.settlementCorroboration?.publicVerdict ?? 0})`,
     `  Active throughout window (A): ${m.activeThroughoutWindow.count} (A only ${m.activeThroughoutWindow.activeOnly})`,
     `  Scheduled settlements succeeded (B): ${m.scheduledSettlementsSucceeded.count}` +
       ` (B only ${m.scheduledSettlementsSucceeded.settlementsOnly})`,
@@ -1249,6 +1317,35 @@ async function main() {
   await collectUpdates({ fetchPage: page, state, since: SINCE, until: UNTIL, maxPages: MAX_PAGES, onPage: saveState });
   saveState();
 
+  state.verdicts ??= {};
+  const verdictLookups = { requested: 0, found: 0, notFound: [], failed: [] };
+  if (lifecycle) {
+    for (const updateId of settlementIdsNeedingVerdicts(lifecycle, state.evidence)) {
+      if (state.verdicts[updateId]) continue;
+      verdictLookups.requested += 1;
+      try {
+        const res = await fetch(`${SCAN}/api/scan/v0/events/${encodeURIComponent(updateId)}?daml_value_encoding=compact_json`);
+        if (res.status === 404) {
+          verdictLookups.notFound.push(updateId);
+          continue;
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const verdict = verdictFromEvent(await res.json());
+        if (verdict) {
+          state.verdicts[updateId] = verdict;
+          verdictLookups.found += 1;
+        } else {
+          verdictLookups.notFound.push(updateId);
+        }
+      } catch (err) {
+        verdictLookups.failed.push({ updateId, error: err.message });
+      }
+    }
+    saveState();
+    console.error(`approval records: ${verdictLookups.found} fetched, ${Object.keys(state.verdicts).length} cached,` +
+      ` ${verdictLookups.notFound.length} not found, ${verdictLookups.failed.length} failed`);
+  }
+
   // -------------------------------------------------------------------------
   // Per-app rollup
   // -------------------------------------------------------------------------
@@ -1265,6 +1362,7 @@ async function main() {
     since: SINCE, until: UNTIL,
     targetApps: TARGET_APPS, targetStreams: TARGET_STREAMS,
     collection: state.collection,
+    verdicts: Object.values(state.verdicts),
   });
   const milestoneByApp = new Map(lifecycleReport.perApp.map((a) => [a.app, a]));
   const evaluated = lifecycleReport.payments;
@@ -1384,7 +1482,8 @@ async function main() {
       eligibility: 'per leg: relationship excluded when payer or receiver is an excluded party, or payer == receiver',
       featuredApps: 'only relationships whose payer party is registered under an INTEGRATORS app with featuredApp: true count toward the targets',
       payments: `only ${Object.keys(EVENT_KINDS).filter(countsAsPayment).join(', ')} count as payments; funding, authorization and pending events are reported per kind`,
-      qualification: 'A: one active interval (lifecycle, clamped to the scheduled start, scheduled end and funding deadline) covers the whole window; B: every due settlement in the window settled by due + grace (timed by the Scan-corroborated settlement transaction, not by when it was recorded) and corroborated by a Scan SettleBatch; a relationship with an unresolved settlement conflict never qualifies',
+      qualification: 'A: one active interval (lifecycle, clamped to the scheduled start, scheduled end and funding deadline) covers the whole window; B: every due settlement in the window settled by due + grace (timed by the Scan-corroborated settlement transaction, not by when it was recorded) and corroborated either by a public Scan SettleBatch for that stream, leg and sequence or, for private tokens, by a public accepted approval record submitted by the lifecycle operator that names the payer, the receiver and the asset registrar; a relationship with an unresolved settlement conflict never qualifies',
+      verdictLookups,
       config: lifecycleReport.config,
     },
     networkTransactionsScanned: state.scanned,
@@ -1416,6 +1515,13 @@ async function main() {
     evidence: STATE_FILE ? `see ${STATE_FILE}` : lifecycleReport.evidence,
   };
   console.log(JSON.stringify(report, null, 2));
+  if (env('EVIDENCE_HTML')) {
+    writeFileSync(env('EVIDENCE_HTML'), renderEvidencePage(report, {
+      appNames: integrators.apps ?? {},
+      explorerUrl: env('EXPLORER_URL') || undefined,
+    }));
+    console.error(`evidence page -> ${env('EVIDENCE_HTML')}`);
+  }
 
   console.error('\nPer-app usage (payments only):');
   for (const a of perApp) {
@@ -1426,7 +1532,7 @@ async function main() {
       `${a.imputedBurnCc !== undefined ? `/${a.imputedBurnCc}CC` : ''}  active ${a.firstSeen.slice(0, 10)}→${a.lastSeen.slice(0, 10)}`);
   }
   console.error(`\nM4 milestone (qualify = A active throughout ${QUALIFY_DAYS}d window AND B every due settlement on time` +
-    ` within ${SETTLE_GRACE_SECONDS}s and Scan-corroborated):`);
+    ` within ${SETTLE_GRACE_SECONDS}s and publicly corroborated):`);
   console.error(formatLifecycleTable(lifecycleReport));
   if (tagMismatches.length) {
     console.error(`\nWARNING: ${tagMismatches.length} settlement(s) where the integrator/app tag ` +

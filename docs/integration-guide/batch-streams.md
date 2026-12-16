@@ -413,7 +413,7 @@ Each relationship is checked twice:
 | Check | Passes when |
 | ----- | ----------- |
 | Active throughout the window | One active period (from activation or resume until a pause, cancel, completion or the funding running out) covers the whole window, with no tolerance at either end. The period never starts before the scheduled `startTime` and ends no later than the scheduled `endTime` and the settlement deadline of the funding in use; a stream without a known start, end or funding deadline does not pass |
-| Scheduled settlements succeeded | Every period that fell due in the window was settled for its sequence within `SETTLE_GRACE_SECONDS` (default one day), and each settlement is corroborated on Scan by the same update id with this leg |
+| Scheduled settlements succeeded | Every period that fell due in the window was settled for its sequence within `SETTLE_GRACE_SECONDS` (default one day), and each settlement is corroborated publicly by the same update id (see below) |
 
 A relationship qualifies when both pass. Only relationships whose payer is
 registered under an app with `"featuredApp": true` in the `INTEGRATORS` file
@@ -438,6 +438,27 @@ until it is reconciled (`milestone.unresolvedConflicts`).
 `milestone.status` is `passed`, `not_met`, `incomplete` or `unverified`, and is
 never `passed` for an incomplete collection. Without a lifecycle file the
 Scan-only figures are reported separately and marked unverified.
+
+A settlement is corroborated in one of two ways:
+
+| Asset | Public evidence | What it shows |
+| ----- | --------------- | ------------- |
+| CC | The SettleBatch on Scan's update feed | The payment itself: this stream, leg and sequence, and the amount |
+| Private tokens such as USDCx | The approval record from `GET /api/scan/v0/events/{updateId}` | The network accepted it, when, the lifecycle operator submitted it, and the payer, the receiver and the asset's registrar took part. The amount stays private |
+
+The report looks up approval records only for lifecycle settlements Scan has no
+contents for, and caches them in `STATE_FILE`. `milestone.qualifyingStreamsByAsset`
+and `milestone.settlementCorroboration` split the result by asset and by kind of
+evidence. The ledger export ties each update id to its stream and period; the
+public record confirms that the update exists, was accepted on time and
+involved those parties.
+
+`EVIDENCE_HTML=evidence.html` also writes a page for reviewers: the totals, the
+qualifying streams per featured app and asset, and for each stream its schedule
+and every payment with a link to the transaction (`EXPLORER_URL`, default
+`https://ccview.io/updates/`). It leaves out party ids and amounts.
+`node scripts/m4-evidence-page.mjs report.json integrators.json` rebuilds the
+page from a saved report.
 
 For a batch that should count, use a weekly period with five or six payments
 (35 to 42 days), fund the whole runway up front, and start the window once it
