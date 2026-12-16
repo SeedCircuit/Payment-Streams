@@ -25,6 +25,7 @@
 import {
   HoldingsEmptyError,
   queryActiveContractsRaw,
+  retryWalletRead,
   queryActiveContractsByInterfaceRaw,
   submitAndWait,
   fetchUpdateById,
@@ -262,6 +263,13 @@ async function discoverReceiverClaimCid(party: string, ref: string): Promise<str
  * and decimal amount (summed for the proxy's funding pre-check). Throws a clear,
  * actionable error when the wallet is empty or the rows can't be decoded.
  */
+export function readHoldingsToSpend(
+  payerParty: string,
+  opts?: { instrumentId?: string; instrumentAdmin?: string; holdingTemplateId?: string },
+): Promise<Holding[]> {
+  return retryWalletRead(() => readPayerHoldings(payerParty, opts));
+}
+
 export async function readPayerHoldings(
   payerParty: string,
   opts?: { instrumentId?: string; instrumentAdmin?: string; holdingTemplateId?: string },
@@ -534,7 +542,7 @@ export async function settleV1ViaWallet(
   //    participant — CC by default; a non-CC stream (e.g. USDCx) supplies its
   //    instrument so the right holdings are drawn, not Amulet. Throws a clear,
   //    actionable error when the wallet is empty or the records can't be read.
-  const holdings = await readPayerHoldings(payerParty, {
+  const holdings = await readHoldingsToSpend(payerParty, {
     ...(opts.assetInstrumentId ? { instrumentId: opts.assetInstrumentId } : {}),
     ...(opts.assetInstrumentAdmin ? { instrumentAdmin: opts.assetInstrumentAdmin } : {}),
     ...(opts.assetHoldingTemplateId ? { holdingTemplateId: opts.assetHoldingTemplateId } : {}),
@@ -745,7 +753,7 @@ export async function fundReceiverClaimV1ViaWallet(
   payerParty: string,
   opts: { force?: boolean; amount?: string; unlockAt?: string; expiresAt?: string } = {},
 ): Promise<V1ReceiverClaimRecord | { funded: false; reason: string }> {
-  const holdings = await readPayerHoldings(payerParty);
+  const holdings = await readHoldingsToSpend(payerParty);
   const allocation = await client.prepareAllocationV1(id, {
     force: opts.force,
     amount: opts.amount,

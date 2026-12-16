@@ -9,6 +9,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import type {
   CreateStreamParams,
   RenewParams,
+  Stream,
   StreamFilter,
   PendingStreamRequestFilter,
 } from '@canton-streams/sdk/browser';
@@ -18,6 +19,7 @@ import type {
   V1ReceivedPendingOffer,
   StreamInstrument,
 } from '../api/client.js';
+import { filterStreams } from '../api/client.js';
 import { useCantonClient } from './useCantonClient.js';
 import { useAssets } from './useAssets.js';
 import { useAuth } from '../store/auth.js';
@@ -72,14 +74,19 @@ function invalidateStreamsAfterMutation(queryClient: ReturnType<typeof useQueryC
   }, POST_MUTATION_RETRY_DELAY);
 }
 
+const WALLET_POLL_MS = 60_000;
+
 export function useStreams(filter?: StreamFilter) {
   const client = useCantonClient();
+  const wallet = client?.isHostedWalletSession() ?? false;
 
   return useQuery({
-    queryKey: ['streams', filter],
-    queryFn: () => client!.listStreams(filter),
+    queryKey: wallet ? ['streams', 'wallet'] : ['streams', filter],
+    queryFn: () => (wallet ? client!.listStreams() : client!.listStreams(filter)),
+    select: wallet && filter ? (streams: Stream[]) => filterStreams(streams, filter) : undefined,
     enabled: !!client,
-    refetchInterval: 15_000,
+    refetchInterval: wallet ? WALLET_POLL_MS : 15_000,
+    refetchOnWindowFocus: !wallet,
   });
 }
 
@@ -90,7 +97,8 @@ export function usePendingStreamRequests(filter?: PendingStreamRequestFilter) {
     queryKey: ['stream-requests', filter],
     queryFn: () => client!.listPendingStreamRequests(filter),
     enabled: !!client,
-    refetchInterval: 10_000,
+    refetchInterval: client?.isHostedWalletSession() ? WALLET_POLL_MS : 10_000,
+    refetchOnWindowFocus: !client?.isHostedWalletSession(),
   });
 }
 
@@ -253,7 +261,8 @@ export function useReceivedV1() {
     queryFn: () =>
       useWallet ? listReceivedViaWallet(party!, assets ?? []) : client!.listReceivedV1(),
     enabled: !!client && (!useWallet || (!!party && assetsReady)),
-    refetchInterval: 12_000,
+    refetchInterval: useWallet ? 30_000 : 12_000,
+    refetchOnWindowFocus: !useWallet,
   });
 }
 

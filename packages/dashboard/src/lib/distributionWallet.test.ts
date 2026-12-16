@@ -10,7 +10,7 @@ import {
   fundDistributionWithWallet,
 } from './distributionWallet.js';
 import { submitAndWait } from './hostedWalletLedger.js';
-import { extractUpdateId, readPayerHoldings, walletSubmitError } from './settleV1Wallet.js';
+import { extractUpdateId, readHoldingsToSpend, walletSubmitError } from './settleV1Wallet.js';
 
 vi.mock('./hostedWalletLedger.js', () => ({
   submitAndWait: vi.fn(),
@@ -18,7 +18,7 @@ vi.mock('./hostedWalletLedger.js', () => ({
 
 vi.mock('./settleV1Wallet.js', () => ({
   extractUpdateId: vi.fn(),
-  readPayerHoldings: vi.fn(),
+  readHoldingsToSpend: vi.fn(),
   walletSubmitError: vi.fn(),
 }));
 
@@ -73,11 +73,11 @@ describe('distribution wallet orchestration', () => {
         settlementDeadline: new Date('2026-10-20T00:00:00Z'),
       }),
     ).rejects.toThrow('Only the distribution payer');
-    expect(readPayerHoldings).not.toHaveBeenCalled();
+    expect(readHoldingsToSpend).not.toHaveBeenCalled();
   });
 
   it('prefunds the complete iterated-settlement runway', async () => {
-    vi.mocked(readPayerHoldings).mockResolvedValue([{ cid: 'holding-cid', amount: 500 }]);
+    vi.mocked(readHoldingsToSpend).mockResolvedValue([{ cid: 'holding-cid', amount: 500 }]);
     const prepareDistributionFunding = vi.fn().mockResolvedValue({
       command: { ExerciseCommand: { choice: 'AllocationFactory_Allocate' } },
       disclosedContracts: [{ contractId: 'rules-cid' }],
@@ -118,7 +118,7 @@ describe('distribution wallet orchestration', () => {
   });
 
   it('funds a per-recipient batch through the batch endpoint', async () => {
-    vi.mocked(readPayerHoldings).mockResolvedValue([{ cid: 'holding-cid', amount: 500 }]);
+    vi.mocked(readHoldingsToSpend).mockResolvedValue([{ cid: 'holding-cid', amount: 500 }]);
     const prepareBatchFunding = vi.fn().mockResolvedValue({
       command: { ExerciseCommand: { choice: 'AllocationFactory_Allocate' } },
       disclosedContracts: [{ contractId: 'rules-cid' }],
@@ -140,7 +140,7 @@ describe('distribution wallet orchestration', () => {
 
     const result = await fundBatchWithWallet(client, params);
 
-    expect(readPayerHoldings).toHaveBeenCalledWith(payer, {
+    expect(readHoldingsToSpend).toHaveBeenCalledWith(payer, {
       instrumentId: 'Amulet',
       instrumentAdmin: 'CoinAdmin::abcdef12',
       holdingTemplateId: undefined,
@@ -172,7 +172,7 @@ describe('distribution wallet orchestration', () => {
         instrumentId: { admin: 'CoinAdmin::abcdef12', id: 'Amulet' },
       }),
     ).rejects.toThrow('at least one whole period');
-    expect(readPayerHoldings).not.toHaveBeenCalled();
+    expect(readHoldingsToSpend).not.toHaveBeenCalled();
   });
 
   it('rejects receipt authorization by a different party', async () => {

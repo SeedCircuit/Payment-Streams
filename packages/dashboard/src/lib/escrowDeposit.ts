@@ -15,7 +15,7 @@
  */
 
 import { submitAndWait } from './hostedWalletLedger.js';
-import { readPayerHoldings, extractUpdateId, walletSubmitError } from './settleV1Wallet.js';
+import { readHoldingsToSpend, extractUpdateId, walletSubmitError } from './settleV1Wallet.js';
 import type { CreateEscrowParams, EscrowPreparedDeposit, EscrowView } from '../api/client.js';
 
 /** The proxy calls this orchestrator needs from the API client. */
@@ -41,7 +41,7 @@ export async function createEscrowViaWallet(
 ): Promise<EscrowView> {
   // 1. Read the payer's spendable holdings of the chosen asset from its own
   //    participant (CC by default; the selected instrument for a non-CC vault).
-  const holdings = await readPayerHoldings(params.payerParty, {
+  const holdings = await readHoldingsToSpend(params.payerParty, {
     ...(params.assetInstrumentId ? { instrumentId: params.assetInstrumentId } : {}),
     ...(params.assetInstrumentAdmin ? { instrumentAdmin: params.assetInstrumentAdmin } : {}),
     ...(params.assetHoldingTemplateId ? { holdingTemplateId: params.assetHoldingTemplateId } : {}),

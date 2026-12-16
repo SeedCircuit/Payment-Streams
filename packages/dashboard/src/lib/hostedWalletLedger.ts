@@ -168,6 +168,20 @@ export function isWalletRateLimited(err: unknown): boolean {
  * nothing" so the UI can keep the last known balance rather than show a dash
  * that reads as zero. Keeps the adapter's original error as `cause`.
  */
+export async function retryWalletRead<T>(
+  read: () => Promise<T>,
+  delaysMs: readonly number[] = [3_000, 8_000],
+): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await read();
+    } catch (err) {
+      if (!(err instanceof WalletReadFailedError) || attempt >= delaysMs.length) throw err;
+      await new Promise((resolve) => setTimeout(resolve, delaysMs[attempt]));
+    }
+  }
+}
+
 export class WalletReadFailedError extends Error {
   constructor(cause: unknown) {
     const detail = cause instanceof Error ? cause.message : String(cause);

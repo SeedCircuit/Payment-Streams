@@ -84,6 +84,16 @@ export interface TokenStandardCancelArgs {
 // Client
 // ---------------------------------------------------------------------------
 
+export function filterStreams(streams: readonly Stream[], filter?: StreamFilter): Stream[] {
+  return streams.filter((s) => {
+    if (filter?.sender && s.config.sender !== filter.sender) return false;
+    if (filter?.recipient && s.config.recipient !== filter.recipient) return false;
+    if (filter?.status && s.state.status !== filter.status) return false;
+    if (filter?.vestingMode && s.config.vestingMode.mode !== filter.vestingMode) return false;
+    return true;
+  });
+}
+
 export class CantonStreamsApi {
   constructor(
     private readonly baseUrl: string,
@@ -122,7 +132,7 @@ export class CantonStreamsApi {
    * Cantor8 / Send / Bron) with no JWT bearer token. Reads in this
    * mode go through `walletClient.ledgerApi` rather than the proxy.
    */
-  private isHostedWalletSession(): boolean {
+  isHostedWalletSession(): boolean {
     if (PROXY_AUTH === 'wallet-session') return isHostedLedgerAvailable();
     if (this.getToken()) return false;
     if (!isHostedLedgerAvailable()) return false;
@@ -328,14 +338,7 @@ export class CantonStreamsApi {
         // applied server-side, so call-sites see consistent
         // behavior whether we routed through the proxy or the
         // wallet's ledgerApi.
-        return streams.filter((s) => {
-          if (filter?.sender && s.config.sender !== filter.sender) return false;
-          if (filter?.recipient && s.config.recipient !== filter.recipient) return false;
-          if (filter?.status && s.state.status !== filter.status) return false;
-          if (filter?.vestingMode && s.config.vestingMode.mode !== filter.vestingMode)
-            return false;
-          return true;
-        });
+        return filterStreams(streams, filter);
       } catch (err) {
         if (this.isDarNotDeployedError(err)) return [];
         throw err;

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { DistributionRecord } from '../api/client.js';
-import { authorizedMessage, isReservedStream } from './batchGroups.js';
+import { authorizedMessage, groupDistributions, isReservedStream, itemEnded, itemStartedAt } from './batchGroups.js';
+import { inListView, listCounts } from '../components/primitives/ListViewTabs.js';
 import { fundedPeriods, nextPayment } from './distributionSchedule.js';
 import { awaitingYourAuthorization } from '../hooks/useDistributions.js';
 import { streamBadge } from '../components/streams/ReservedStreamCard.js';
@@ -71,6 +72,20 @@ describe('reserved streams', () => {
     expect(
       nextPayment(stream({ totalFunded: undefined, fundedPeriods: 1, settlementCount: 1, status: 'DistributionActive' })),
     ).toBeUndefined();
+  });
+
+  it('sort newest first and split current from ended', () => {
+    const older = stream({ contractId: 'old', streamId: 'a.r1', batchId: 'a', startTime: '2026-11-01T00:00:00.000Z', endTime: '2026-11-01T00:06:00.000Z', status: 'DistributionCompleted' });
+    const newer = stream({ contractId: 'new', streamId: 'b.r1', batchId: 'b' });
+    const items = groupDistributions([older, newer], () => false)
+      .slice()
+      .sort((x, y) => itemStartedAt(y) - itemStartedAt(x));
+    expect(items.map((item) => (item.kind === 'batch' ? item.batch.batchId : item.record.contractId))).toEqual(['new', 'old']);
+    const ended = items.map(itemEnded);
+    expect(ended).toEqual([false, true]);
+    expect(listCounts(ended)).toEqual({ current: 1, ended: 1, all: 2 });
+    expect(inListView(true, 'current')).toBe(false);
+    expect(inListView(true, 'all')).toBe(true);
   });
 
   it('list only invitations this party still has to authorize', () => {

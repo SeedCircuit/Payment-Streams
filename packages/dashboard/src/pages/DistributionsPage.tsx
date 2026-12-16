@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 import Decimal from 'decimal.js';
-import { Check, Copy, Layers, Plus, RotateCcw, WalletCards, XCircle } from 'lucide-react';
+import { Check, Copy, Layers, Plus, RotateCcw, Search, WalletCards, XCircle } from 'lucide-react';
 import type { DistributionAccount, DistributionRecord } from '../api/client.js';
 import {
   useAuthorizeDistributionReceipt,
@@ -27,7 +27,15 @@ import {
   statusLabel,
   suggestedFundingDeadline,
 } from '../lib/distributionSchedule.js';
-import { groupDistributions, isReservedStream } from '../lib/batchGroups.js';
+import {
+  authorizedMessage,
+  groupDistributions,
+  isReservedStream,
+  itemEnded,
+  itemSearchText,
+  itemStartedAt,
+} from '../lib/batchGroups.js';
+import { ListViewTabs, inListView, listCounts, type ListView } from '../components/primitives/ListViewTabs.js';
 import {
   FundingBalance,
   Metric,
@@ -84,11 +92,23 @@ export function DistributionsPage() {
     message: string;
   } | null>(null);
   const [autoFundBatch, setAutoFundBatch] = useState<string | null>(null);
+  const [view, setView] = useState<ListView>(focusStream ? 'all' : 'current');
+  const [search, setSearch] = useState('');
 
   const records = (distributions.data ?? []).filter((record) => !isReservedStream(record));
   const isPayerRecord = (record: DistributionRecord) =>
     record.payerAccount.owner === party && record.viewerRole !== 'recipient';
   const items = useMemo(() => groupDistributions(records, isPayerRecord), [records, party]);
+  const sorted = useMemo(
+    () => items.map((item) => ({ item, ended: itemEnded(item) })).sort((a, b) => itemStartedAt(b.item) - itemStartedAt(a.item)),
+    [items],
+  );
+  const counts = listCounts(sorted.map((entry) => entry.ended));
+  const query = search.trim().toLowerCase();
+  const shown = sorted
+    .filter((entry) => inListView(entry.ended, view))
+    .filter((entry) => !query || itemSearchText(entry.item).includes(query))
+    .map((entry) => entry.item);
 
   const openFunding = (record: DistributionRecord) => {
     const count = defaultPeriodsToFund(record);
@@ -159,7 +179,7 @@ export function DistributionsPage() {
         message:
           result.confirmation === 'confirmed'
             ? record.batchId
-              ? 'Receipt authorized. Your payments start now; periods already due are paid in catch-up while the funding lasts.'
+              ? authorizedMessage(record, Date.now())
               : 'Receipt authorized. Payments start once every recipient has authorized.'
             : 'Your wallet accepted the authorization but did not confirm it yet. Do not authorize again; this page updates shortly.',
       });
@@ -240,8 +260,39 @@ export function DistributionsPage() {
         </div>
       )}
 
+      {records.length > 0 && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 18 }}>
+          <ListViewTabs view={view} counts={counts} onChange={setView} />
+          <div
+            style={{
+              display: 'flex', alignItems: 'center', gap: 6,
+              background: 'var(--bg-elev)', border: '1px solid var(--line-2)', borderRadius: 'var(--r-md)',
+              padding: '6px 10px', minWidth: 220, maxWidth: 320,
+            }}
+          >
+            <Search size={12} style={{ color: 'var(--fg-4)' }} />
+            <input
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder="Search by name or party…"
+              aria-label="Search batch streams"
+              style={{ background: 'transparent', border: 'none', outline: 'none', fontSize: 12.5, color: 'var(--fg)', width: '100%' }}
+            />
+          </div>
+        </div>
+      )}
+      {records.length > 0 && shown.length === 0 && (
+        <div className="card" style={{ padding: 28, textAlign: 'center', fontSize: 12.5, color: 'var(--fg-3)' }}>
+          {query
+            ? 'No batch streams match your search.'
+            : view === 'current'
+              ? 'No current batch streams. Ended ones are under Ended.'
+              : 'No ended batch streams.'}
+        </div>
+      )}
+
       <div style={{ display: 'grid', gap: 14 }}>
-        {items.map((item) => {
+        {shown.map((item) => {
           if (item.kind === 'batch') {
             return (
               <MemberBatchCard

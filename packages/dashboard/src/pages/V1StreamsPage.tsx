@@ -18,10 +18,11 @@ import { isReservedStream, memberAmount } from '../lib/batchGroups.js';
 import { cadence, scheduledPeriods } from '../lib/distributionSchedule.js';
 import { streamBadge } from '../components/streams/ReservedStreamCard.js';
 import type { DistributionRecord, V1StreamView } from '../api/client.js';
+import { ListViewTabs, inListView, listCounts, type ListView } from '../components/primitives/ListViewTabs.js';
 
 type StreamRow =
-  | { readonly kind: 'direct'; readonly key: string; readonly at: number; readonly parties: string; readonly view: V1StreamView }
-  | { readonly kind: 'reserved'; readonly key: string; readonly at: number; readonly parties: string; readonly record: DistributionRecord };
+  | { readonly kind: 'direct'; readonly key: string; readonly at: number; readonly ended: boolean; readonly parties: string; readonly view: V1StreamView }
+  | { readonly kind: 'reserved'; readonly key: string; readonly at: number; readonly ended: boolean; readonly parties: string; readonly record: DistributionRecord };
 
 function reservedRows(records: readonly DistributionRecord[]): StreamRow[] {
   const current = new Map<string, DistributionRecord>();
@@ -29,10 +30,12 @@ function reservedRows(records: readonly DistributionRecord[]): StreamRow[] {
     if (!isReservedStream(record) || record.replacedBy) continue;
     current.set(record.batchId!, record);
   }
+  const now = Date.now();
   return [...current.values()].map((record) => ({
     kind: 'reserved',
     key: `reserved-${record.batchId}`,
     at: Date.parse(record.startTime) || 0,
+    ended: ['Completed', 'Cancelled'].includes(streamBadge(record, now)),
     parties: `${record.payerAccount.owner} ${record.legs.map((leg) => leg.receiver.owner).join(' ')} ${record.name ?? ''}`,
     record,
   }));
@@ -75,28 +78,35 @@ export function V1StreamsPage() {
   const { party } = useAuth();
   const [search, setSearch] = useState('');
   const [range, setRange] = useState<DateRange>('all');
+  const [view, setView] = useState<ListView>('current');
   const streamsQ = useStreamsV1();
   const features = useFeatures();
   const reservedOn = features.isEnabled('distributions');
   const distributions = useDistributions();
   const createRoute = reservedOn ? '/reserved/new' : '/v1/create';
 
-  const visible = useMemo<StreamRow[]>(() => {
-    const q = search.trim().toLowerCase();
-    const cutoff = rangeCutoff(range);
-    const direct: StreamRow[] = (streamsQ.data ?? []).map((view) => ({
+  const all = useMemo<StreamRow[]>(() => {
+    const direct: StreamRow[] = (streamsQ.data ?? []).map((stream) => ({
       kind: 'direct',
-      key: view.agreement.agreementId,
-      at: createdMs(view),
-      parties: `${view.agreement.payerParty} ${view.agreement.recipientParty}`,
-      view,
+      key: stream.agreement.agreementId,
+      at: createdMs(stream),
+      ended: stream.agreement.status === 'stopped',
+      parties: `${stream.agreement.payerParty} ${stream.agreement.recipientParty}`,
+      view: stream,
     }));
     const reserved = reservedOn ? reservedRows(distributions.data ?? []) : [];
-    return [...direct, ...reserved]
+    return [...direct, ...reserved].sort((a, b) => b.at - a.at);
+  }, [streamsQ.data, distributions.data, reservedOn]);
+
+  const inRange = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const cutoff = rangeCutoff(range);
+    return all
       .filter((row) => !q || row.parties.toLowerCase().includes(q))
-      .filter((row) => cutoff === 0 || row.at >= cutoff)
-      .sort((a, b) => b.at - a.at);
-  }, [streamsQ.data, distributions.data, reservedOn, search, range]);
+      .filter((row) => cutoff === 0 || row.at >= cutoff);
+  }, [all, search, range]);
+  const counts = listCounts(inRange.map((row) => row.ended));
+  const visible = inRange.filter((row) => inListView(row.ended, view));
 
   return (
     <div style={{ paddingTop: 28 }}>
@@ -114,6 +124,7 @@ export function V1StreamsPage() {
       />
 
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 18 }}>
+        <ListViewTabs view={view} counts={counts} onChange={setView} />
         <div
           style={{
             display: 'flex', alignItems: 'center', gap: 6,
@@ -125,7 +136,7 @@ export function V1StreamsPage() {
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search by name…"
+            placeholder="Search by name or party…"
             style={{ background: 'transparent', border: 'none', outline: 'none', fontSize: 12.5, color: 'var(--fg)', width: '100%' }}
           />
         </div>
@@ -157,7 +168,17 @@ export function V1StreamsPage() {
         <ErrorState error={streamsQ.error} title="Could not load streams" onRetry={() => streamsQ.refetch()} />
       )}
 
-      {streamsQ.data && visible.length === 0 && !streamsQ.isPending && (
+      {streamsQ.data && all.length > 0 && visible.length === 0 && (
+        <div className="card" style={{ padding: 28, textAlign: 'center', fontSize: 12.5, color: 'var(--fg-3)' }}>
+          {search.trim() || range !== 'all'
+            ? 'No streams match these filters.'
+            : view === 'current'
+              ? 'No current streams. Ended ones are under Ended.'
+              : 'No ended streams.'}
+        </div>
+      )}
+
+      {streamsQ.data && all.length === 0 && !streamsQ.isPending && (
         <div className="card" style={{ padding: 36, textAlign: 'center' }}>
           <p style={{ margin: '0 0 14px', color: 'var(--fg-3)', fontSize: 13 }}>No streams yet.</p>
           <Link to={createRoute} className="btn btn-primary" style={{ display: 'inline-flex' }}>

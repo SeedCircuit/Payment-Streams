@@ -194,6 +194,39 @@ export function groupDistributions(
   });
 }
 
+export function itemRecords(item: DistributionViewItem): readonly DistributionRecord[] {
+  return item.kind === 'batch' ? item.batch.members : [item.record];
+}
+
+export function itemStartedAt(item: DistributionViewItem): number {
+  return Math.min(...itemRecords(item).map((record) => Date.parse(record.startTime) || 0));
+}
+
+export function itemEnded(item: DistributionViewItem): boolean {
+  if (item.kind === 'batch') {
+    const status = batchStatus(item.batch.members);
+    return status === 'Finished' || status === 'Cancelled';
+  }
+  if (item.kind === 'member') {
+    const status = memberStatus(item.record);
+    return status === 'Finished' || status === 'Stopped' || status === 'Replaced';
+  }
+  const status = effectiveStatus(item.record);
+  return status === 'DistributionCompleted' || status === 'DistributionCancelled';
+}
+
+export function itemSearchText(item: DistributionViewItem): string {
+  return itemRecords(item)
+    .flatMap((record) => [
+      record.name ?? '',
+      record.batchId ?? record.streamId,
+      record.payerAccount.owner,
+      ...record.legs.map((leg) => leg.receiver.owner),
+    ])
+    .join(' ')
+    .toLowerCase();
+}
+
 export type BatchStatus =
   | 'NeedsFunding'
   | 'AwaitingRecipients'

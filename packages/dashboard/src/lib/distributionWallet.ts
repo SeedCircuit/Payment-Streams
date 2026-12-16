@@ -7,7 +7,7 @@ import type {
 } from '../api/client.js';
 import Decimal from 'decimal.js';
 import { submitAndWait } from './hostedWalletLedger.js';
-import { extractUpdateId, readPayerHoldings, walletSubmitError } from './settleV1Wallet.js';
+import { extractUpdateId, readHoldingsToSpend, walletSubmitError } from './settleV1Wallet.js';
 
 export interface FundDistributionParams {
   readonly record: DistributionRecord;
@@ -81,7 +81,7 @@ export async function fundDistributionWithWallet(
   }
   const periodAmount = new Decimal(params.record.grossAmountPerPeriod);
   const prefundedAmount = periodAmount.times(params.periods);
-  const holdings = await readPayerHoldings(params.payerParty, {
+  const holdings = await readHoldingsToSpend(params.payerParty, {
     instrumentId: params.record.instrumentId.id,
     instrumentAdmin: params.record.instrumentId.admin,
     holdingTemplateId: params.holdingTemplateId,
@@ -122,7 +122,7 @@ export async function fundBatchWithWallet(
   if (!Number.isSafeInteger(params.periods) || params.periods < 1) {
     throw new Error('Funding runway must be at least one whole period.');
   }
-  const holdings = await readPayerHoldings(params.payerParty, {
+  const holdings = await readHoldingsToSpend(params.payerParty, {
     instrumentId: params.instrumentId.id,
     instrumentAdmin: params.instrumentId.admin,
     holdingTemplateId: params.holdingTemplateId,
